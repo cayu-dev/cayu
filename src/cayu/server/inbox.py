@@ -165,8 +165,48 @@ class InboxKnowledgeEarlierDrop(_InboxModel):
     )
 
 
+class MergedKnowledgeNote(_InboxModel):
+    """One note that a merge would replace or cites, redacted for known secrets."""
+
+    entry_id: str
+    revision: int = Field(ge=1, description="The revision that was merged.")
+    kept: Literal["archives", "leaves"] = Field(
+        description="What keeping the merge does to the note: archives it, or leaves it as it is."
+    )
+    changed: bool = Field(
+        description=(
+            "Whether the note was changed or deleted after the merge was proposed, which then "
+            "can't be kept."
+        )
+    )
+    withheld: bool = Field(
+        description=(
+            "Whether the note is there but you may not read it as it is now, such as an "
+            "archived one without full access. The merge can still be dropped."
+        )
+    )
+    current_revision: int | None = Field(
+        description="The revision shown here; null when the note is gone or withheld from you."
+    )
+    status: str | None = Field(description="That revision's status; null like current_revision.")
+    kind: str | None
+    title: str | None
+    text: str | None = Field(
+        description="That revision's whole text, untrusted; null like current_revision."
+    )
+
+
 class InboxKnowledgeProposal(InboxKnowledgeEntry):
-    """A knowledge proposal's revision, and who dropped the same entry before."""
+    """A knowledge proposal's revision, the notes it merges, and who dropped the same entry
+    before."""
+
+    merges: list[MergedKnowledgeNote] | None = Field(
+        default=None,
+        description=(
+            "The notes a proposed merge was made from. Present on a single-item read "
+            "(GET /api/inbox/{item_id}); null in the list and for other proposals."
+        ),
+    )
 
     dropped_before: InboxKnowledgeEarlierDrop | None = Field(
         default=None,

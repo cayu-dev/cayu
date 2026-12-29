@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from cayu.cli._knowledge_merges import merged_note_rows
 from cayu.cli._knowledge_readers import MAX_KNOWLEDGE_PAGE
 from cayu.cli._output import (
     add_output_options,
@@ -750,6 +751,10 @@ async def _show_entry(args: argparse.Namespace, reader: KnowledgeReader) -> int:
     if isinstance(text, str) and text:
         print("\nText")
         print(terminal_safe(text, keep_lines=True))
+    for heading, merged_text in merged_note_rows(entry.get("merges") or ()):
+        print("\n" + terminal_safe(heading))
+        if merged_text:
+            print(terminal_safe(merged_text, keep_lines=True))
     chunks = entry.get("chunks")
     if isinstance(chunks, list) and len(chunks) > 1:
         print(f"\n{len(chunks)} chunks; --json prints each.")

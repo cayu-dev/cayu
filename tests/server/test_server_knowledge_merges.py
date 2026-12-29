@@ -12,6 +12,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
+from fastapi import Request  # noqa: TC002 - FastAPI reads the annotation
 from fastapi.testclient import TestClient
 from tests.core.test_knowledge_maintenance_persistence import (
     _PRIVILEGED,
@@ -19,17 +20,18 @@ from tests.core.test_knowledge_maintenance_persistence import (
     rejections_leave_the_replacement_pending,
 )
 from tests.core.test_knowledge_merge_review import _change, _erase, _merge, _now, _recreate
-from tests.server.test_inbox_notices import _authenticate
+from tests.server.test_inbox_notices import _authenticate as _authenticate_person
 from tests.server.test_server_inbox import _as
 
 from cayu import CayuApp
 from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceDecisionKind
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus, KnowledgeVisibility
 from cayu.knowledge.scopes import KnowledgeAccessScope
-from cayu.server import ServerConfig, create_server
+from cayu.server import AuthContext, ControlPlaneRoles, ServerConfig, create_server
 from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
 from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 from cayu.storage.knowledge_sqlite import SQLiteKnowledgeStore
+from cayu.vaults.redaction import SecretRedactor
 
 _ACTIVE, _ARCHIVED = KnowledgeStatus.ACTIVE, KnowledgeStatus.ARCHIVED
 _PENDING = KnowledgeStatus.PENDING
@@ -67,10 +69,35 @@ def _run(store: Any, call: Callable[..., Awaitable[Any]], *args: Any) -> Any:
     return asyncio.run(run())
 
 
+def _authenticate(request: Request) -> AuthContext:
+    """``operator-a`` has full access; ``operator-b`` may only read and decide."""
+
+    person = _authenticate_person(request)
+    role = "admin" if person.subject == "operator-a" else "member"
+    return AuthContext(subject=person.subject, claims={"role": role})
+
+
+_authenticate.control_plane_roles = ControlPlaneRoles()  # type: ignore[attr-defined]
+
+
 @contextmanager
-def _client(store: Any, inbox_access: Any = None, scope: Any = _PRIVILEGED) -> Iterator[TestClient]:
+def _client(
+    store: Any,
+    inbox_access: Any = None,
+    scope: Any = _PRIVILEGED,
+    redact: str | None = None,
+    opened: Any = None,
+) -> Iterator[TestClient]:
+    served = opened
     opened = _postgres(store) if isinstance(store, str) else store
-    app = CayuApp(knowledge_store=opened, knowledge_access_scope=scope, enable_logging=False)
+    if served is not None:
+        served.append(opened)
+    app = CayuApp(
+        knowledge_store=opened,
+        knowledge_access_scope=scope,
+        enable_logging=False,
+        secret_redactor=None if redact is None else SecretRedactor(redact),
+    )
     config = ServerConfig.protected(_authenticate)
     with TestClient(create_server(app, config=config, inbox_access=inbox_access)) as client:
         yield client
@@ -140,11 +167,49 @@ def test_an_item_says_what_a_decision_does_and_shows_the_notes(store) -> None:
         assert "Merges 2 notes into one. Keep: " in item["detail"]
         assert "2 of them are archived. Drop: they all stay as they are." in item["detail"]
         assert merge.replacement.text in item["detail"]
-        for ref in merge.proposal.sources:
-            assert f"{ref.entry_id}, revision 1 (archived by a keep)" in item["detail"]
-            assert f"Exact reviewed source content for {ref.entry_id}." in item["detail"]
-        # None of what the proposal records beside the text.
+        shown = [
+            {
+                "entry_id": ref.entry_id,
+                "revision": 1,
+                "kept": "archives",
+                "changed": False,
+                "withheld": False,
+                "current_revision": 1,
+                "status": "active",
+                "kind": "fact",
+                "title": None,
+                "text": f"Exact reviewed source content for {ref.entry_id}.",
+            }
+            for ref in merge.proposal.sources
+        ]
+        # Every note whole, by these fields alone; a list leaves them out.
+        assert item["knowledge"]["merges"] == shown
+        assert listed["knowledge"]["merges"] is None
         assert merge.proposal.fingerprint not in str(item)
+        detail = _get(client, f"/api/knowledge/pending/{merge.replacement.id}")
+        assert detail["merges"] == shown
+
+
+def test_the_notes_are_shown_whole_and_redacted(store) -> None:
+    merge = _run(store, _merge)
+    ref = merge.proposal.sources[0]
+    long = "It says more now. " * 200 + "The key is made-up-key-value."
+    _run(store, _edit, ref.entry_id, long)
+    with _client(store, redact="made-up-key-value") as client:
+        [listed] = _items(client)
+        [changed, same] = _get(client, f"/api/inbox/{listed['id']}")["item"]["knowledge"]["merges"]
+        assert len(changed["text"]) > 3000 and "made-up-key-value" not in changed["text"]
+        assert changed["changed"] and not same["changed"]
+        assert (changed["revision"], changed["current_revision"]) == (1, 2)
+
+
+async def _edit(store: Any, entry_id: str, text: str) -> None:
+    current = await store.get_entry(entry_id, access_scope=_PRIVILEGED)
+    await store.append_entry_revision(
+        current.model_copy(update={"revision": 2, "text": text, "metadata": {"private": "no"}}),
+        expected_revision=1,
+        access_scope=_PRIVILEGED,
+    )
 
 
 def test_a_keep_in_the_inbox_is_the_maintenance_decision(store) -> None:
@@ -213,7 +278,10 @@ def test_a_note_created_again_leaves_only_a_drop_and_is_not_shown(store) -> None
         assert before["decisions"] == ["keep", "drop"]
         assert listed["decisions"] == shown["decisions"] == ["drop"]
         assert "changed or deleted" in shown["detail"]
-        assert "Something else entirely." not in shown["detail"]
+        assert "Something else entirely." not in str(shown)
+        [gone, same] = shown["knowledge"]["merges"]
+        assert (gone["changed"], gone["current_revision"], gone["text"]) == (True, None, None)
+        assert same["changed"] is False and gone["withheld"] is False
         refused = _settle(client, before["id"], decision="keep")
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"]["code"] == "superseded"
@@ -230,7 +298,7 @@ def test_a_keep_after_a_note_changed_says_so_and_closes_the_item(store) -> None:
         [listed] = _items(client)
         assert shown["decisions"] == listed["decisions"] == ["drop"]
         assert "it can't be kept any more: drop it." in shown["detail"]
-        assert "(now revision 2, active)" in shown["detail"]
+        assert [note["changed"] for note in shown["knowledge"]["merges"]] == [True, False]
         refused = _settle(client, item["id"], decision="keep")
         assert refused.status_code == 409, refused.text
         detail = refused.json()["detail"]
@@ -327,6 +395,153 @@ def test_who_may_not_see_one_note_learns_nothing_of_the_merge(store) -> None:
             path = f"/api/knowledge/archived/{replacement}"
             found = client.get(path, headers=_as(person))
             assert found.status_code == (200 if seen else 404)
+
+
+def _paths(client: TestClient, merge: Any) -> tuple[str, str]:
+    """The two routes that show the notes."""
+
+    [item] = _items(client)
+    return f"/api/inbox/{item['id']}", f"/api/knowledge/pending/{merge.replacement.id}"
+
+
+def _notes(answer: dict[str, Any]) -> list[dict[str, Any]]:
+    return (answer["item"]["knowledge"] if "item" in answer else answer)["merges"]
+
+
+#: Whether a member reads a merged note that has this status by now.
+_MEMBER_READS = {
+    KnowledgeStatus.ACTIVE: True,
+    KnowledgeStatus.PENDING: True,
+    KnowledgeStatus.ARCHIVED: False,
+    KnowledgeStatus.DELETED: False,
+}
+
+
+async def _become(store: Any, merge: Any, status: KnowledgeStatus) -> None:
+    """The first note, no longer the one that was merged, with ``status``."""
+
+    ref = merge.proposal.sources[0]
+    if status is KnowledgeStatus.ACTIVE:
+        await _change(store, merge)
+        return
+    await store.transition_entry_status(
+        ref.entry_id,
+        expected_revision=ref.revision,
+        access_scope=_PRIVILEGED,
+        from_status=KnowledgeStatus.ACTIVE,
+        to_status=status,
+    )
+
+
+@pytest.mark.parametrize("status", list(KnowledgeStatus))
+def test_who_reads_a_merged_note_of_each_status(store, status) -> None:
+    # A new status needs a line of its own here.
+    member = _MEMBER_READS[status]
+    merge = _run(store, _merge)
+    with _client(store) as client:
+        paths = _paths(client, merge)
+        _run(store, _become, merge, status)
+        for path in paths:
+            for person, reads in (("operator-a", True), ("operator-b", member)):
+                [note, _] = _notes(_get(client, path, person))
+                assert note["changed"] and note["withheld"] is not reads
+                assert note["status"] == (status.value if reads else None)
+                assert (note["text"] is not None) is reads
+
+
+async def _delete_archived(store: Any, merge: Any) -> None:
+    entry_id = merge.proposal.sources[0].entry_id
+    await store.delete_entry(entry_id, expected_revision=2, access_scope=_PRIVILEGED)
+
+
+@pytest.mark.parametrize("status", ["archived", "deleted", "archived, then deleted"])
+@pytest.mark.parametrize("dropped_before", [False, True])
+def test_a_note_archived_or_deleted_since_is_withheld_without_full_access(
+    store, monkeypatch, dropped_before, status
+) -> None:
+    merge = _run(store, _merge)
+    ref = merge.proposal.sources[0]
+    if dropped_before:
+        _show_an_earlier_drop(monkeypatch)
+    with _client(store) as client:
+        paths = _paths(client, merge)
+        _run(store, _change, merge, status.partition(",")[0])
+        if "then" in status:
+            _run(store, _delete_archived, merge)
+        for path in paths:
+            [withheld, same] = _notes(_get(client, path, "operator-b"))
+            assert withheld == {
+                "entry_id": ref.entry_id,
+                "revision": 1,
+                "kept": "archives",
+                "changed": True,
+                "withheld": True,
+                **dict.fromkeys(("current_revision", "status", "kind", "title", "text")),
+            }
+            assert same["withheld"] is False and same["text"]
+            [read, _] = _notes(_get(client, path, "operator-a"))
+            assert (read["status"], read["withheld"]) == (status.split()[-1], False)
+            assert read["text"]
+        shown = _get(client, paths[0], "operator-b")["item"]
+        assert shown["decisions"] == ["drop"] and "drop it." in shown["detail"]
+        assert (shown["knowledge"]["dropped_before"] is not None) is dropped_before
+        dropped = _settle(client, shown["id"], "operator-b", decision="drop")
+        assert dropped.status_code == 200, dropped.text
+
+
+def _show_an_earlier_drop(monkeypatch) -> None:
+    async def earlier(*_: Any) -> dict[str, Any]:
+        return {
+            "revision": 1,
+            "decided_by": None,
+            "decided_at": "2026-01-01T00:00:00Z",
+            "reason": "Not yet.",
+        }
+
+    monkeypatch.setattr("cayu.server._inbox_routes.earlier_drop", earlier)
+    monkeypatch.setattr("cayu.server._kept_knowledge.earlier_drop", earlier)
+
+
+@pytest.mark.parametrize("dropped_before", [False, True])
+@pytest.mark.parametrize("route", [0, 1])
+def test_only_a_note_that_was_checked_is_shown(store, monkeypatch, route, dropped_before) -> None:
+    """A note is written again right after the rule was asked about it. The answer has the
+    revision that the rule allowed, and the next one is refused."""
+
+    merge = _run(store, _merge)
+    first = merge.proposal.sources[0].entry_id
+    asked: list[int] = []
+    writing = False
+
+    async def rule(person, scope) -> bool:
+        note = scope.knowledge
+        if person.subject != "operator-b" or note is None or note.entry_id != first:
+            return True
+        if writing and not asked:
+            asked.append(note.revision)
+            current = await opened[0].get_entry(first, access_scope=_PRIVILEGED)
+            await opened[0].append_entry_revision(
+                current.model_copy(update={"revision": 2, "text": "Not for operator-b."}),
+                expected_revision=1,
+                access_scope=_PRIVILEGED,
+            )
+        return note.revision == 1
+
+    opened: list[Any] = []
+    if dropped_before:
+        _show_an_earlier_drop(monkeypatch)
+    with _client(store, rule, opened=opened) as client:
+        path = _paths(client, merge)[route]
+        writing = True
+        answer = client.get(path, headers=_as("operator-b"))
+        assert asked == [1]
+        assert answer.status_code == 200, answer.text
+        assert "Not for operator-b." not in answer.text
+        [note, _] = _notes(answer.json())
+        assert (note["current_revision"], note["changed"]) == (1, False)
+        refused = client.get(path, headers=_as("operator-b"))
+        assert refused.status_code == 404, refused.text
+        assert "Not for operator-b." in client.get(path, headers=_as("operator-a")).text
 
 
 def _without(merge: Any, *, archived: bool) -> KnowledgeAccessScope:

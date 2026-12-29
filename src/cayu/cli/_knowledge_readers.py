@@ -277,21 +277,24 @@ class StoreKnowledgeReader:
         return KnowledgeReviewWorkflow(self._store, access_scope=self._scope)
 
     async def load_entry(self, entry_id: str) -> dict[str, Any] | None:
+        from cayu.knowledge._access_rules import _knowledge_scope_allows_entry
         from cayu.knowledge._evidence_view import ALL_EVIDENCE, visible_evidence
         from cayu.knowledge.records import (
             current_knowledge_validity,
             knowledge_confirmer_json,
             knowledge_validity_json,
         )
+        from cayu.storage._knowledge_merge import merged_notes_json
         from cayu.storage._knowledge_rejection import earlier_rejection_json
 
         entry = await self._store.get_entry(entry_id, access_scope=self._scope)
         if entry is None:
             return None
+        merged = None
         if entry.status is not KnowledgeStatus.ACTIVE:
             try:
                 # Raises for a merge of notes that this scope may not all read.
-                await self._workflow().merged_notes(entry)
+                merged = await self._workflow().merged_notes(entry)
             except KeyError:
                 return None
         dropped = await self._workflow().earlier_rejection(entry)
@@ -324,6 +327,18 @@ class StoreKnowledgeReader:
                     named, revision=revision, access_scope=self._scope
                 ),
                 sessions=True,
+            ),
+            "merges": None
+            if merged is None or entry.status is not KnowledgeStatus.PENDING
+            else merged_notes_json(
+                # The review also finds archived notes that this scope can't read itself.
+                tuple(
+                    note
+                    if note.entry is None or _knowledge_scope_allows_entry(self._scope, note.entry)
+                    else note.without_text()
+                    for note in merged
+                ),
+                _redact,
             ),
             "dropped_before": None if dropped is None else earlier_rejection_json(dropped),
             "chunks": _redacted_chunks(chunks),

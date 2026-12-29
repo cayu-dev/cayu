@@ -26,12 +26,15 @@ import type {
   InboxItemState,
   InboxKnowledgeReliance,
   InboxSettleRequest,
+  MergedKnowledgeNote,
   PendingKnowledgeDetailResponse,
   RecoveryRequest,
 } from "../types"
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
 import { approvalMarks, decidedCalls } from "./inbox-approval"
+import { mergedNoteState, mergeOutOfDate, mergeSummary, notesFor } from "./inbox-merge"
 import { noticeFields, noticeLines, noticeLink } from "./inbox-notice"
+import { noLongerWaits, proposalQuery } from "./inbox-proposal"
 import { isKnowledgeChangedConflict, relianceNotes, withKnowledgeSeen } from "./inbox-reliance"
 import { inboxKeys, refreshAfterChange } from "./keys"
 
@@ -137,16 +140,7 @@ export function InboxCard({
   const available = item.kind === "knowledge" ? reviewKnowledge : decisionsEnabled
   // Without the full text, the card shows the listed summary and decides from that.
   const readsKnowledge = !!api.knowledgeEntry
-  const knowledgeSource = useQuery({
-    queryKey: partKeys.knowledgeEntry(item.knowledge?.entry_id, item.knowledge?.revision),
-    queryFn: ({ signal }) => api.knowledgeEntry!(item.knowledge!.entry_id, signal),
-    enabled: readsKnowledge && item.kind === "knowledge" && !!item.knowledge,
-  })
-  const knowledgeReady =
-    !readsKnowledge ||
-    (!!knowledgeSource.data &&
-      !knowledgeSource.error &&
-      knowledgeSource.data.revision === item.knowledge?.revision)
+  const keepable = item.decisions.includes("keep")
   // The host settles recoveries itself, with the evidence the person gives.
   const recoversInPlace = !!api.recover
   const recoveryEvidence = useQuery({
@@ -234,6 +228,24 @@ export function InboxCard({
   // A real pending recovery remains unresolved until the authoritative Inbox read removes it.
   const decided =
     item.kind === "recovery" ? recoversInPlace && recover.isSuccess : settleItem.isSuccess
+  const knowledgeSource = useQuery(
+    proposalQuery(item, api.knowledgeEntry, settleItem.isPending || settleItem.isSuccess),
+  )
+  // Decided elsewhere, expired or closed since the Inbox was read.
+  const goneSince = !decided && item.kind === "knowledge" && noLongerWaits(knowledgeSource.error)
+  const ended = decided || goneSince
+  const knowledgeReady =
+    !readsKnowledge ||
+    (!!knowledgeSource.data &&
+      !knowledgeSource.error &&
+      knowledgeSource.data.revision === item.knowledge?.revision)
+  // The notes a proposed merge was made from, once its full text is read.
+  const merges = notesFor(knowledgeReady ? knowledgeSource.data?.merges : null, keepable)
+  // The server's own words when they say more than the text: who dropped it before.
+  const knowledgeQuote =
+    merges && !item.knowledge?.dropped_before
+      ? knowledgeSource.data!.text
+      : (item.detail ?? item.title)
   const decide = (
     decision: InboxSettleRequest["decision"],
     extra: Partial<InboxSettleRequest> = {},
@@ -495,9 +507,13 @@ export function InboxCard({
   } else {
     body = (
       <>
-        <p>{item.agent_name ?? "The specialist"} wants to remember:</p>
+        <p>
+          {merges
+            ? `A proposed merge of ${merges.length === 1 ? "1 note" : `${merges.length} notes`} into this one:`
+            : `${item.agent_name ?? "The specialist"} wants to remember:`}
+        </p>
         <blockquote className="whitespace-pre-wrap break-words rounded-lg bg-muted px-3 py-2">
-          {item.detail ?? item.title}
+          {knowledgeQuote}
         </blockquote>
       </>
     )
@@ -505,7 +521,7 @@ export function InboxCard({
       <>
         <Button
           size="sm"
-          disabled={busy || !item.decisions.includes("keep")}
+          disabled={busy || !keepable || (!!merges && mergeOutOfDate(merges))}
           onClick={() => decide("keep")}
         >
           Keep
@@ -561,12 +577,14 @@ export function InboxCard({
       data-inbox-item={item.id}
       className={cn(
         "min-w-0 break-words rounded-xl border bg-card",
-        decided ? "border-border opacity-70" : "border-warning/50 shadow-xs",
+        ended ? "border-border opacity-70" : "border-warning/50 shadow-xs",
       )}
     >
       <div className="flex items-center gap-2 border-b border-border px-3.5 py-2 text-xs">
         <Icon icon={kindIcon} className="size-3.5 text-warning" aria-hidden="true" />
-        <span className="font-medium text-warning">{decided ? "Decided" : label}</span>
+        <span className="font-medium text-warning">
+          {decided ? "Decided" : goneSince ? "No longer waiting" : label}
+        </span>
         {context && (
           <>
             <span className="text-muted-foreground">·</span>
@@ -608,8 +626,9 @@ export function InboxCard({
         )}
         {item.kind === "knowledge" && item.knowledge && (
           <KnowledgeSource
-            quoted={item.detail ?? item.title}
+            quoted={knowledgeQuote}
             entry={knowledgeSource.data}
+            merges={merges}
             error={knowledgeSource.error}
             revision={item.knowledge.revision}
             shown={readsKnowledge}
@@ -665,7 +684,7 @@ export function InboxCard({
             Answer by {new Date(item.notice.answer_by).toLocaleString()}
           </p>
         )}
-        {!decided && item.kind !== "recovery" && !asks && (
+        {!ended && item.kind !== "recovery" && !asks && (
           <details className="text-xs" open={override || !!argumentError}>
             <summary className="cursor-pointer text-muted-foreground">Decision options</summary>
             <div className="mt-3 space-y-3">
@@ -726,7 +745,7 @@ export function InboxCard({
           </details>
         )}
       </div>
-      {!decided && (
+      {!ended && (
         <div className="flex flex-wrap gap-2 border-t border-border px-3.5 py-2.5">{actions}</div>
       )}
       {settle.error && (
@@ -856,6 +875,7 @@ const SESSION_SOURCE = "cayu://sessions/"
 function KnowledgeSource({
   quoted,
   entry,
+  merges,
   error,
   revision,
   shown,
@@ -864,6 +884,8 @@ function KnowledgeSource({
   /** The text the card already quotes; not repeated. */
   quoted: string
   entry: PendingKnowledgeDetailResponse | undefined
+  /** The notes of a merge, unless they are older than what the item offers. */
+  merges: MergedKnowledgeNote[] | null
   error: unknown
   revision: number
   /** Whether the host reads proposals' full text. */
@@ -872,6 +894,10 @@ function KnowledgeSource({
 }) {
   const { Link } = useInboxHost()
   if (!shown) return null
+  if (noLongerWaits(error))
+    return (
+      <p role="status">This proposal no longer waits. It was decided elsewhere, or it is gone.</p>
+    )
   if (error) return <p className="text-xs text-muted-foreground">Source details are unavailable.</p>
   if (!entry) return <p role="status">Loading source details…</p>
   if (entry.revision !== revision)
@@ -902,6 +928,7 @@ function KnowledgeSource({
           {entry.text}
         </p>
       )}
+      {merges && <MergedNotes notes={merges} />}
       <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
         {sessionId ? (
           <>
@@ -955,6 +982,37 @@ function KnowledgeSource({
         </details>
       )}
     </>
+  )
+}
+
+/** The whole notes a merge was made from, so the person can compare them with its text. */
+function MergedNotes({ notes }: { notes: MergedKnowledgeNote[] }) {
+  return (
+    <section className="space-y-2">
+      <p>{mergeSummary(notes)}</p>
+      {notes.map((note) => (
+        <div
+          key={`${note.entry_id}@${note.revision}`}
+          className="min-w-0 space-y-1 rounded-lg border border-border px-3 py-2"
+        >
+          {note.title && <p className="font-medium [overflow-wrap:anywhere]">{note.title}</p>}
+          {note.text !== null && (
+            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{note.text}</p>
+          )}
+          <p
+            className={cn(
+              "text-xs [overflow-wrap:anywhere]",
+              note.changed ? "text-destructive" : "text-muted-foreground",
+            )}
+          >
+            <code className="font-mono">
+              {note.entry_id}@{note.revision}
+            </code>{" "}
+            · {mergedNoteState(note, notes)}
+          </p>
+        </div>
+      ))}
+    </section>
   )
 }
 

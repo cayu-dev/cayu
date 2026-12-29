@@ -37,9 +37,13 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 
 A knowledge entry that [merges other entries](memory-foundation.md#atomic-reviewed-knowledge-maintenance)
 says in `detail` what a keep and a drop do. Read on its own (`GET /inbox/{item_id}`), it
-also shows the start of each entry it merges and whether a keep archives that entry. If one
-of them has changed since, only `drop` is offered, and a `keep` answers 409 with the code
-`superseded`, merges nothing and closes the item. Someone who may not see one of the
+also has `knowledge.merges`: every entry it merges, with its whole text, whether a keep
+`archives` it or `leaves` it as it is, and whether it `changed` since (then the text is what
+it says now, or null when the entry is gone). An entry that someone may not read as it is
+now, such as one archived since for a role without full access, is named with `withheld` and
+without its text or title, and the merge can still be dropped. `cayu inbox show` and `cayu knowledge show`
+print them. If one of them has changed or is gone, only `drop` is offered, and a `keep`
+answers 409 with the code `superseded`, merges nothing and closes the item. Someone who may not see one of the
 entries, by the application's [access rule](#who-decides-and-who-may) or the review's
 access scope, doesn't see the item, and gets 404 for it, also after it was kept or dropped
 and for a decision they repeat. A kept merge is then read as the ordinary entry it became.

@@ -71,6 +71,7 @@ from cayu.server.inbox import InboxDecider
 from cayu.sessions.event_queries import EventQueryResultTooLarge
 from cayu.sessions.inspection import SessionInspectionIdentity
 from cayu.sessions.knowledge_usage import retained_knowledge_usage
+from cayu.storage._knowledge_merge import merged_notes_json
 from cayu.storage._knowledge_rejection import (
     DROP_OPERATION_ANNOTATION,
     KnowledgeReviewMaterialTooLarge,
@@ -650,10 +651,11 @@ def register_kept_knowledge(
                 raise HTTPException(422, str(exc)) from None
             if entry is None or entry.status is not status:
                 raise HTTPException(404, "Knowledge entry not found.")
+        merged = None
         if status is KnowledgeStatus.ACTIVE:
             await gate.require_knowledge(auth_context, entry)
         else:
-            await gate.require_proposal(
+            merged = await gate.require_proposal(
                 auth_context,
                 owner,
                 entry,
@@ -725,6 +727,10 @@ def register_kept_knowledge(
         except (NotImplementedError, PermissionError):
             detail["evidence"] = None
         if status is KnowledgeStatus.PENDING:
+            if merged is not None:
+                detail["merges"] = merged_notes_json(
+                    await gate.shown_notes(auth_context, owner, merged, roles), app.redact_json
+                )
             detail["dropped_before"] = await earlier_drop(owner, entry, gate, auth_context, roles)
         if status is KnowledgeStatus.ACTIVE:
             # Checks judge kept entries only; the registry decides, as when they run.

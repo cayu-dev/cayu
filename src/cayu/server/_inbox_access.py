@@ -59,6 +59,9 @@ _SESSION_PENDING_LIMIT = 200
 # A manual-recovery handoff is a rare event; a bounded newest-first scan finds it.
 _HANDOFF_SCAN_PAGE = 50
 _HANDOFF_SCAN_PAGES = 20
+#: The statuses a caller without full access may read, once the access rule allows the entry.
+#: Every other one takes full access.
+_READ_WITHOUT_FULL_ACCESS = frozenset({KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING})
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,13 +161,69 @@ class InboxAccessGate:
         """Whether this caller may see every note ``entry`` was merged from. True for an
         entry that no maintenance proposal made."""
 
+        return (await self._merged(person, workflow, entry))[0]
+
+    async def permits_merge_of(
+        self,
+        person: AuthContext | None,
+        entry: KnowledgeEntry,
+        notes: Sequence[KnowledgeMergeNote] | None,
+    ) -> bool:
+        """``permits_proposal`` for whoever has read the ``notes`` already, to show them."""
+
+        return await self.permits(person, self.knowledge_scope(entry)) and (
+            notes is None or await self._permits_notes(person, entry, notes)
+        )
+
+    async def shown_notes(
+        self,
+        person: AuthContext | None,
+        workflow: KnowledgeReviewWorkflow,
+        notes: Sequence[KnowledgeMergeNote],
+        roles: ControlPlaneRoles | None,
+    ) -> tuple[KnowledgeMergeNote, ...]:
+        """``notes`` that the rule allows, without the text of those this caller may not read
+        for another reason, as ``entry_loader`` decides. Reading them again to show them
+        would show what nobody checked, so these are the ones to serialize."""
+
+        full = has_full_access(person, roles)
+        return tuple(
+            [
+                note
+                if note.entry is None or await self._reads(person, workflow, note.entry, full)
+                else note.without_text()
+                for note in notes
+            ]
+        )
+
+    async def _reads(
+        self,
+        person: AuthContext | None,
+        workflow: KnowledgeReviewWorkflow,
+        entry: KnowledgeEntry,
+        full: bool,
+    ) -> bool:
+        """Whether this caller may read ``entry``, once the rule allows it itself: what
+        everyone may read, or anything with full access, and then every note it merges."""
+
+        if not full and entry.status not in _READ_WITHOUT_FULL_ACCESS:
+            return False
+        return entry.status is KnowledgeStatus.ACTIVE or await self.permits_merged(
+            person, workflow, entry
+        )
+
+    async def _merged(
+        self, person: AuthContext | None, workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry
+    ) -> tuple[bool, tuple[KnowledgeMergeNote, ...] | None]:
+        """``permits_merged`` with the notes it asked about."""
+
         if not merges_entries(entry):
-            return True
+            return True, None
         merges = await workflow.review_merges([entry])
         merge = merges.get(entry.id)
         if merge is None:
-            return entry.id not in merges
-        return await self._permits_notes(person, entry, merge.notes)
+            return entry.id not in merges, None
+        return await self._permits_notes(person, entry, merge.notes), merge.notes
 
     async def permits_proposal(
         self, person: AuthContext | None, workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry
@@ -237,13 +296,10 @@ class InboxAccessGate:
             entry = await workflow.get_review_entry(entry_id, revision=revision)
             if entry is None:
                 raise PermissionError("Knowledge entry not visible.")
-            if entry.status is KnowledgeStatus.ARCHIVED and not archived_visible:
-                raise PermissionError("Knowledge entry not visible.")
-            if entry.status is KnowledgeStatus.ACTIVE:
-                visible = await self.permits(person, self.knowledge_scope(entry))
-            else:
-                visible = await self.permits_proposal(person, workflow, entry)
-            if not visible:
+            if not (
+                await self.permits(person, self.knowledge_scope(entry))
+                and await self._reads(person, workflow, entry, archived_visible)
+            ):
                 raise PermissionError("Knowledge entry not visible.")
             return entry
 
@@ -449,17 +505,20 @@ class InboxAccessGate:
         workflow: KnowledgeReviewWorkflow,
         entry: KnowledgeEntry,
         absent: str | None = None,
-    ) -> None:
+    ) -> tuple[KnowledgeMergeNote, ...] | None:
         """Refuse showing or deciding ``entry`` as the proposal it is or was, when it or a
         note it merges is hidden. ``absent`` is what the route says of a missing entry: that
-        a note exists which this caller may not see isn't theirs to learn."""
+        a note exists which this caller may not see isn't theirs to learn. Returns the notes
+        of a merge that it asked about, for ``shown_notes``."""
 
         await self.require_knowledge(person, entry)
-        if not await self.permits_merged(person, workflow, entry):
+        permitted, notes = await self._merged(person, workflow, entry)
+        if not permitted:
             raise HTTPException(
                 status_code=404,
                 detail=absent or str(KeyError(f"Knowledge entry {entry.id!r} does not exist.")),
             )
+        return notes
 
     async def require_review(
         self,

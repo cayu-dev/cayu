@@ -159,6 +159,7 @@ from cayu.server.inbox import (
     InboxSettleRequest,
     InboxSettleResponse,
     InboxTaintSource,
+    MergedKnowledgeNote,
     inbox_decisions,
 )
 from cayu.sessions._inbox_item_ids import (
@@ -200,7 +201,11 @@ from cayu.sessions.records import (
     Session,
     SessionStatusConflict,
 )
-from cayu.storage._knowledge_merge import KnowledgeMergeOutOfDate, closed_out_of_date
+from cayu.storage._knowledge_merge import (
+    KnowledgeMergeOutOfDate,
+    closed_out_of_date,
+    merged_notes_json,
+)
 from cayu.storage._knowledge_rejection import verified_rejection
 from cayu.tools.rounds import ToolRoundRecoveryRequest
 
@@ -677,7 +682,7 @@ def _knowledge_item(
     preview = knowledge_excerpt(detail, INBOX_DETAIL_CHARS)
     decisions = list(INBOX_DECISIONS["knowledge"])
     if merged is not None:
-        preview = merge_detail(preview, merged, cayu_app.redact_json, listed=listed)
+        preview = merge_detail(preview, merged, listed=listed)
         if not can_be_kept(merged):
             decisions.remove("keep")
     title = cayu_app.redact_json(entry.title) or knowledge_excerpt(redacted)
@@ -688,7 +693,16 @@ def _knowledge_item(
         title=title or "Knowledge proposal",
         detail=preview or None,
         knowledge=InboxKnowledgeProposal(
-            entry_id=entry.id, revision=entry.revision, kind=entry.kind, dropped_before=before
+            entry_id=entry.id,
+            revision=entry.revision,
+            kind=entry.kind,
+            merges=None
+            if merged is None or listed
+            else [
+                MergedKnowledgeNote(**note)
+                for note in merged_notes_json(merged, cayu_app.redact_json)
+            ],
+            dropped_before=before,
         ),
         decisions=decisions,
     )
@@ -2341,7 +2355,11 @@ def inbox_operations(
         )
 
     async def knowledge_item_state(
-        workflow: KnowledgeReviewWorkflow, locator: _KnowledgeLocator, *, review: bool = False
+        workflow: KnowledgeReviewWorkflow,
+        locator: _KnowledgeLocator,
+        auth_context: AuthContext | None,
+        *,
+        review: bool = False,
     ) -> tuple[InboxItemState, KnowledgeEntry] | None:
         """What happened to one exact proposal revision, from the revision after it.
 
@@ -2349,6 +2367,9 @@ def inbox_operations(
         item to the inbox access rule. With ``review`` the revisions are read as a
         reviewer reads them (``get_review_entry``), so a proposal the access scope can no
         longer read once dropped (an agent's recall scope) is found.
+
+        The state of a pending proposal carries the item, so it is ``None`` for a caller the
+        rule keeps from it or from a note it merges. The rule isn't asked about the others.
         """
 
         read = workflow.get_review_entry if review else workflow.get_entry
@@ -2376,7 +2397,17 @@ def inbox_operations(
                 return None
             if current is not None and current.revision == locator.revision:
                 merged = None if merge is None else merge.notes
-                return _pending_state(_knowledge_item(current, cayu_app, None, merged)), proposal
+                if not await inbox_gate.permits_merge_of(auth_context, proposal, merged):
+                    return None
+                if merged is not None:
+                    merged = await inbox_gate.shown_notes(
+                        auth_context, workflow, merged, control_plane_roles
+                    )
+                dropped = await earlier_drop(
+                    workflow, proposal, inbox_gate, auth_context, control_plane_roles
+                )
+                item = _knowledge_item(proposal, cayu_app, dropped, merged)
+                return _pending_state(item), proposal
             return InboxItemState(id=item_id, kind="knowledge", status="unavailable"), proposal
         # Ordinary decisions preserve proposal content. Reviewed drops additionally
         # carry annotations authenticated by the exact atomic publication receipt.
@@ -2476,15 +2507,17 @@ def inbox_operations(
         return settled, proposal
 
     async def readback(
-        workflow: KnowledgeReviewWorkflow, locator: _KnowledgeLocator
+        workflow: KnowledgeReviewWorkflow,
+        locator: _KnowledgeLocator,
+        auth_context: AuthContext | None,
     ) -> tuple[InboxItemState, KnowledgeEntry] | None:
         """The proposal's state after a decision. Read in the access scope first, then as a
         reviewer: a kept correction is archived as applied, which a scope without archived
         entries (an agent's recall scope) can't read back."""
 
-        current = await knowledge_item_state(workflow, locator)
+        current = await knowledge_item_state(workflow, locator, auth_context)
         if current is None and workflow.review_access_scope != workflow.access_scope:
-            current = await knowledge_item_state(workflow, locator, review=True)
+            current = await knowledge_item_state(workflow, locator, auth_context, review=True)
         return current
 
     async def settle_knowledge_item(
@@ -2544,7 +2577,7 @@ def inbox_operations(
             KnowledgeRevisionConflict,
             ValueError,
         ) as exc:
-            current = await readback(workflow, locator)
+            current = await readback(workflow, locator, auth_context)
             if current is None:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
             if isinstance(exc, KnowledgeMergeOutOfDate):
@@ -2552,7 +2585,7 @@ def inbox_operations(
             if current[0].status == "pending":
                 raise _conflict("conflict", str(exc), current[0]) from exc
             raise _state_conflict(current[0]) from exc
-        current = await readback(workflow, locator)
+        current = await readback(workflow, locator, auth_context)
         if current is None and dropped is not None:
             # A scope without the archived status (an agent's recall scope) can't read the
             # proposal back once it is dropped, so answer from the drop just recorded.
@@ -3007,20 +3040,13 @@ def inbox_operations(
                 return await session_item_state(item), item
         elif isinstance(locator, _KnowledgeLocator) and knowledge_review_workflow is not None:
             workflow = knowledge_review_workflow()
-            known = await knowledge_item_state(workflow, locator)
-            if known is not None and await inbox_gate.permits_proposal(
-                auth_context, workflow, known[1]
+            known = await knowledge_item_state(workflow, locator, auth_context)
+            # A pending item was checked with the notes it shows, and isn't read again.
+            if known is not None and (
+                known[0].item is not None
+                or await inbox_gate.permits_proposal(auth_context, workflow, known[1])
             ):
-                state, proposal = known
-                if state.item is not None:
-                    dropped = await earlier_drop(
-                        workflow, proposal, inbox_gate, auth_context, control_plane_roles
-                    )
-                    if dropped is not None:
-                        merged = await workflow.merged_notes(proposal)
-                        item = _knowledge_item(proposal, cayu_app, dropped, merged)
-                        state = state.model_copy(update={"item": item})
-                return state, (workflow, locator)
+                return known[0], (workflow, locator)
         elif isinstance(locator, _NoticeLocator) and notice_store is not None:
             checked = await checked_notice(locator, auth_context)
             if checked is not None:
@@ -3297,7 +3323,7 @@ def inbox_operations(
         workflow = knowledge_review_workflow()
         if workflow.review_access_scope == workflow.access_scope:
             return None
-        known = await knowledge_item_state(workflow, locator, review=True)
+        known = await knowledge_item_state(workflow, locator, auth_context, review=True)
         if known is None:
             return None
         state, proposal = known

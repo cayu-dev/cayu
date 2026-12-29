@@ -10197,6 +10197,21 @@
             ],
             "description": "Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one."
           },
+          "merges": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MergedKnowledgeNote"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a merge a maintenance pass proposed: the notes it was made from. Null for every other entry.",
+            "title": "Merges"
+          },
           "metadata": {
             "additionalProperties": true,
             "title": "Metadata",
@@ -31731,7 +31746,7 @@
       },
       "InboxKnowledgeProposal": {
         "additionalProperties": false,
-        "description": "A knowledge proposal's revision, and who dropped the same entry before.",
+        "description": "A knowledge proposal's revision, the notes it merges, and who dropped the same entry\nbefore.",
         "properties": {
           "dropped_before": {
             "anyOf": [
@@ -31751,6 +31766,21 @@
           "kind": {
             "title": "Kind",
             "type": "string"
+          },
+          "merges": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MergedKnowledgeNote"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The notes a proposed merge was made from. Present on a single-item read (GET /api/inbox/{item_id}); null in the list and for other proposals.",
+            "title": "Merges"
           },
           "revision": {
             "minimum": 1.0,
@@ -32915,6 +32945,21 @@
               }
             ],
             "description": "Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one."
+          },
+          "merges": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MergedKnowledgeNote"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a merge a maintenance pass proposed: the notes it was made from. Null for every other entry.",
+            "title": "Merges"
           },
           "metadata": {
             "additionalProperties": true,
@@ -37276,6 +37321,113 @@
         "title": "MemoryVariantOperationalReport",
         "type": "object"
       },
+      "MergedKnowledgeNote": {
+        "additionalProperties": false,
+        "description": "One note that a merge would replace or cites, redacted for known secrets.",
+        "properties": {
+          "changed": {
+            "description": "Whether the note was changed or deleted after the merge was proposed, which then can't be kept.",
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "current_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The revision shown here; null when the note is gone or withheld from you.",
+            "title": "Current Revision"
+          },
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "kept": {
+            "description": "What keeping the merge does to the note: archives it, or leaves it as it is.",
+            "enum": [
+              "archives",
+              "leaves"
+            ],
+            "title": "Kept",
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "revision": {
+            "description": "The revision that was merged.",
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "That revision's status; null like current_revision.",
+            "title": "Status"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "That revision's whole text, untrusted; null like current_revision.",
+            "title": "Text"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "withheld": {
+            "description": "Whether the note is there but you may not read it as it is now, such as an archived one without full access. The merge can still be dropped.",
+            "title": "Withheld",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entry_id",
+          "revision",
+          "kept",
+          "changed",
+          "withheld",
+          "current_revision",
+          "status",
+          "kind",
+          "title",
+          "text"
+        ],
+        "title": "MergedKnowledgeNote",
+        "type": "object"
+      },
       "Message": {
         "additionalProperties": false,
         "description": "Frozen transcript message.\n\nMessages and their parts are immutable once constructed: attribute\nassignment is rejected, `content` is a tuple, and every part entering the\nmessage is copied so the message exclusively owns its JSON payloads. The\nfreeze is shallow, though \u2014 nested payload dicts stay mutable \u2014 so sharing\na validated instance is safe only while every holder treats payloads as\nread-only. Hot-path `copy_message` \"copies\" are no-ops under that\ncontract; `detach_message` produces a genuinely isolated copy for\nstorage/trust boundaries, and `copy.deepcopy` isolates as well.",
@@ -39817,6 +39969,21 @@
               }
             ],
             "description": "Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one."
+          },
+          "merges": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MergedKnowledgeNote"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a merge a maintenance pass proposed: the notes it was made from. Null for every other entry.",
+            "title": "Merges"
           },
           "metadata": {
             "additionalProperties": true,

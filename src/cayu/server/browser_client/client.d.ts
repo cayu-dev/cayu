@@ -377,6 +377,24 @@ export interface InboxItem {
     entry_id: string
     revision: number
     kind: string
+    /** The notes a proposed merge was made from. Null in the list and for other proposals. */
+    merges?: {
+      entry_id: string
+      /** The revision that was merged. */
+      revision: number
+      /** What keeping the merge does to the note: archives it, or leaves it as it is. */
+      kept: "archives" | "leaves"
+      /** Changed or deleted after the merge was proposed, which then can't be kept. */
+      changed: boolean
+      /** The note is there, but you may not read it as it is now. The merge can be dropped. */
+      withheld: boolean
+      /** The revision shown here. This and what follows are null when it is gone or withheld. */
+      current_revision: number | null
+      status: string | null
+      kind: string | null
+      title: string | null
+      text: string | null
+    }[] | null
     /** Set when a reviewer dropped this entry and it was proposed again. */
     dropped_before?: {
       revision: number

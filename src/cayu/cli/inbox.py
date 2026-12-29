@@ -51,6 +51,7 @@ from cayu.cli._inbox_client import (
     notice_detail,
     recovery_evidence,
 )
+from cayu.cli._knowledge_merges import merged_note_rows
 from cayu.cli._output import add_output_options, output_destination
 from cayu.cli.project import (
     ProjectError,
@@ -1511,6 +1512,10 @@ def _print_state(state: dict[str, Any], review: dict[str, Any] | None = None) ->
             ("command", _command_summary_text(item.get("command_summary"))),
             *_approval_rows(item, review),
             ("detail", item.get("detail")),
+            *(
+                ("merges", "\n".join(row))
+                for row in merged_note_rows((item.get("knowledge") or {}).get("merges") or ())
+            ),
             ("question", item.get("question")),
             ("options", _numbered(item.get("options") or ())),
             ("created", item.get("created_at")),

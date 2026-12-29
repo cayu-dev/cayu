@@ -13,7 +13,7 @@ doesn't exist, whatever they ask of it.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -80,12 +80,20 @@ class KnowledgeMergeKept:
 class KnowledgeMergeNote:
     """One note a merge was made from. ``entry`` is its current revision, ``None`` when it is
     gone or not this reviewer's to read any more; ``unchanged`` says whether that is still the
-    revision that was merged, and ``archived_by_keep`` whether a keep archives it."""
+    revision that was merged, and ``archived_by_keep`` whether a keep archives it. ``withheld``
+    says that it is there but whoever asks may not read it as it is now."""
 
     ref: KnowledgeRevisionRef
     entry: KnowledgeEntry | None
     unchanged: bool
     archived_by_keep: bool
+    withheld: bool = False
+
+    def without_text(self) -> KnowledgeMergeNote:
+        """This note for somebody who may not read it as it is now. That is only so once it
+        changed, since a waiting merge is of notes that its reviewer may read."""
+
+        return replace(self, entry=None, withheld=True)
 
 
 @dataclass(frozen=True)
@@ -290,6 +298,30 @@ async def _current_notes(
             )
         found[merge.proposal.id] = tuple(notes)
     return found
+
+
+def merged_notes_json(
+    notes: tuple[KnowledgeMergeNote, ...], redact: Callable[[Any], Any]
+) -> list[dict[str, Any]]:
+    """The notes to show a reviewer beside the merged text, by named fields, never a note's
+    metadata: what the notes say now, and whether that is still what was merged. It shows
+    whatever ``notes`` hold, so they have to be the ones that were checked for the reader."""
+
+    return [
+        {
+            "entry_id": redact(note.ref.entry_id),
+            "revision": note.ref.revision,
+            "kept": "archives" if note.archived_by_keep else "leaves",
+            "changed": not note.unchanged,
+            "withheld": note.withheld,
+            "current_revision": None if note.entry is None else note.entry.revision,
+            "status": None if note.entry is None else note.entry.status.value,
+            "kind": None if note.entry is None else redact(note.entry.kind),
+            "title": None if note.entry is None else redact(note.entry.title),
+            "text": None if note.entry is None else redact(note.entry.text),
+        }
+        for note in notes
+    ]
 
 
 def _decision(

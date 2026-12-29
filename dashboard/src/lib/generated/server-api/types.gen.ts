@@ -5145,6 +5145,12 @@ export type ArchivedKnowledgeDetailResponse = {
      */
     last_confirmed_by?: ApiKnowledgeConfirmer | null;
     /**
+     * Merges
+     *
+     * For a merge a maintenance pass proposed: the notes it was made from. Null for every other entry.
+     */
+    merges?: Array<MergedKnowledgeNote> | null;
+    /**
      * Metadata
      */
     metadata: {
@@ -15631,7 +15637,8 @@ export type InboxKnowledgeEarlierDrop = {
 /**
  * InboxKnowledgeProposal
  *
- * A knowledge proposal's revision, and who dropped the same entry before.
+ * A knowledge proposal's revision, the notes it merges, and who dropped the same entry
+ * before.
  */
 export type InboxKnowledgeProposal = {
     /**
@@ -15646,6 +15653,12 @@ export type InboxKnowledgeProposal = {
      * Kind
      */
     kind: string;
+    /**
+     * Merges
+     *
+     * The notes a proposed merge was made from. Present on a single-item read (GET /api/inbox/{item_id}); null in the list and for other proposals.
+     */
+    merges?: Array<MergedKnowledgeNote> | null;
     /**
      * Revision
      */
@@ -16312,6 +16325,12 @@ export type KeptKnowledgeDetailResponse = {
      * Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one.
      */
     last_confirmed_by?: ApiKnowledgeConfirmer | null;
+    /**
+     * Merges
+     *
+     * For a merge a maintenance pass proposed: the notes it was made from. Null for every other entry.
+     */
+    merges?: Array<MergedKnowledgeNote> | null;
     /**
      * Metadata
      */
@@ -18556,6 +18575,68 @@ export type MemoryVariantOperationalReport = {
 };
 
 /**
+ * MergedKnowledgeNote
+ *
+ * One note that a merge would replace or cites, redacted for known secrets.
+ */
+export type MergedKnowledgeNote = {
+    /**
+     * Changed
+     *
+     * Whether the note was changed or deleted after the merge was proposed, which then can't be kept.
+     */
+    changed: boolean;
+    /**
+     * Current Revision
+     *
+     * The revision shown here; null when the note is gone or withheld from you.
+     */
+    current_revision: number | null;
+    /**
+     * Entry Id
+     */
+    entry_id: string;
+    /**
+     * Kept
+     *
+     * What keeping the merge does to the note: archives it, or leaves it as it is.
+     */
+    kept: 'archives' | 'leaves';
+    /**
+     * Kind
+     */
+    kind: string | null;
+    /**
+     * Revision
+     *
+     * The revision that was merged.
+     */
+    revision: number;
+    /**
+     * Status
+     *
+     * That revision's status; null like current_revision.
+     */
+    status: string | null;
+    /**
+     * Text
+     *
+     * That revision's whole text, untrusted; null like current_revision.
+     */
+    text: string | null;
+    /**
+     * Title
+     */
+    title: string | null;
+    /**
+     * Withheld
+     *
+     * Whether the note is there but you may not read it as it is now, such as an archived one without full access. The merge can still be dropped.
+     */
+    withheld: boolean;
+};
+
+/**
  * Message
  *
  * Frozen transcript message.
@@ -19872,6 +19953,12 @@ export type PendingKnowledgeDetailResponse = {
      * Who or what made the confirmation last_confirmed_at comes from; null when that time was written with the revision or the confirmation names no one.
      */
     last_confirmed_by?: ApiKnowledgeConfirmer | null;
+    /**
+     * Merges
+     *
+     * For a merge a maintenance pass proposed: the notes it was made from. Null for every other entry.
+     */
+    merges?: Array<MergedKnowledgeNote> | null;
     /**
      * Metadata
      */

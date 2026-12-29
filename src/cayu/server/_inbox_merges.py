@@ -3,11 +3,9 @@ of the notes it was made from."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from cayu.knowledge._revision_rules import KNOWLEDGE_MERGE_SOURCE_TYPE
-from cayu.server._knowledge_preview import INBOX_DETAIL_CHARS, knowledge_excerpt
 
 if TYPE_CHECKING:
     from cayu.storage._knowledge_merge import KnowledgeMergeNote
@@ -25,14 +23,10 @@ def can_be_kept(notes: tuple[KnowledgeMergeNote, ...]) -> bool:
 
 
 def merge_detail(
-    preview: str,
-    notes: tuple[KnowledgeMergeNote, ...],
-    redact: Callable[[Any], Any],
-    *,
-    listed: bool = False,
+    preview: str, notes: tuple[KnowledgeMergeNote, ...], *, listed: bool = False
 ) -> str:
-    """``preview`` of the merged text, with what a decision does and the notes it was made
-    from. A ``listed`` item says only that it has them, to keep the list short."""
+    """``preview`` of the merged text, after what a decision does. A ``listed`` item has no
+    notes beside it, so it says that there are some."""
 
     count = "1 note" if len(notes) == 1 else f"{len(notes)} notes"
     gone = sum(note.archived_by_keep for note in notes)
@@ -48,24 +42,8 @@ def merge_detail(
             "kept any more: drop it. The next maintenance pass can propose a merge of the notes "
             "as they are now."
         )
-    if listed:
-        return f"Merges {count} into one. {kept} Open it to read them.\n\n{preview}"
-    parts = [f"Merges {count} into one. {kept}", preview]
-    for note in notes:
-        if note.entry is None:
-            parts.append("A note that isn't among those you review any more.")
-            continue
-        state = (
-            ("archived by a keep" if note.archived_by_keep else "stays as it is")
-            if note.unchanged
-            else f"now revision {note.entry.revision}, {note.entry.status.value}"
-        )
-        # Redacted whole before the cut, which could otherwise split a secret.
-        text = knowledge_excerpt(redact(note.entry.text), INBOX_DETAIL_CHARS)
-        parts.append(
-            f"{redact(note.ref.entry_id)}, revision {note.ref.revision} ({state}):\n{text}"
-        )
-    return "\n\n".join(parts)
+    more = " Open it to read them." if listed else ""
+    return f"Merges {count} into one. {kept}{more}\n\n{preview}"
 
 
 async def unlisted_merges(

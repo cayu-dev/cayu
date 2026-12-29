@@ -207,6 +207,7 @@ from cayu.runtime.system_diagnostics import (
 from cayu.runtime.system_diagnostics import (
     SystemVersionDiagnostics as SystemVersionDiagnostics,
 )
+from cayu.server.inbox import MergedKnowledgeNote
 from cayu.server.sse import (
     SSE_ERROR_TEXT_MAX_BYTES,
     SSE_EVENT_DATA_MAX_BYTES,
@@ -4408,6 +4409,13 @@ class PendingKnowledgeDetailResponse(ApiKnowledgeEntryBase):
         description=(
             "The revision's evidence the caller may see, what contradicts it first; null when "
             "the store can't say."
+        ),
+    )
+    merges: list[MergedKnowledgeNote] | None = Field(
+        default=None,
+        description=(
+            "For a merge a maintenance pass proposed: the notes it was made from. Null for "
+            "every other entry."
         ),
     )
     dropped_before: ApiKnowledgeEarlierDrop | None = Field(

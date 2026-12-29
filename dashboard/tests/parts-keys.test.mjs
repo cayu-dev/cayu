@@ -19,6 +19,7 @@ test("every key a part uses starts with cayu", () => {
   const keys = [
     partKeys.all,
     partKeys.knowledgeEntry("k1", 2),
+    partKeys.knowledgeEntry("k1", 2, true),
     partKeys.sessionRecoveries(),
     partKeys.sessionRecoveries("s1"),
     partKeys.sessionRecovery("s1", "a1"),
@@ -32,7 +33,7 @@ test("every key a part uses starts with cayu", () => {
     inboxKeys.item("i1"),
   ]
   for (const key of keys) assert.equal(key[0], "cayu", JSON.stringify(key))
-  for (const key of keys.slice(6)) assert.deepEqual(key.slice(0, 2), inboxKeys.all)
+  for (const key of keys.slice(7)) assert.deepEqual(key.slice(0, 2), inboxKeys.all)
 })
 
 test("prefix keys match the exact keys under them", () => {
