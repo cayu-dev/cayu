@@ -2703,6 +2703,7 @@ class SessionEngine(BeforeStopPolicies):
         prepared_context: InvocationContext,
         structured_output_pending: bool,
         cancellation_baseline: int,
+        continued_admission: AdmitInvocationCommand | None = None,
     ) -> None:
         """Settle an admission whose outcome was lost with its acknowledgement.
 
@@ -2724,13 +2725,18 @@ class SessionEngine(BeforeStopPolicies):
                 invocation_context=context,
                 structured_output_pending=structured_output_pending,
                 cancellation_baseline=cancellation_baseline,
-                before_abandonment=self._deferred_input_publication(context),
+                before_abandonment=(
+                    lambda: self._setup_failures.publish_recovery_input(session, context)
+                )
+                if continued_admission
+                else self._deferred_input_publication(context),
             )
 
         await self._run_settlement.settle_lost_admission(
             error,
             target_active_profile=target_active_profile,
             ledger_for=ledger_for,
+            continued_admission=continued_admission,
             cancellation_baseline=cancellation_baseline,
         )
 
@@ -5320,14 +5326,16 @@ class SessionEngine(BeforeStopPolicies):
                         self.session_store, admission_command
                     )
                 except BaseException as admission_failure:
-                    if not continuing_recovery_boundary:
-                        await self._settle_lost_admission(
-                            admission_failure,
-                            target_active_profile=target_active_profile,
-                            prepared_context=prepared_invocation_context,
-                            structured_output_pending=request.structured_output is not None,
-                            cancellation_baseline=admission_baseline,
-                        )
+                    await self._settle_lost_admission(
+                        admission_failure,
+                        target_active_profile=target_active_profile,
+                        prepared_context=prepared_invocation_context,
+                        structured_output_pending=request.structured_output is not None,
+                        cancellation_baseline=admission_baseline,
+                        continued_admission=admission_command
+                        if continuing_recovery_boundary
+                        else None,
+                    )
                     raise
             else:
                 admission_result = await continuation_handoff.admit(
@@ -5364,28 +5372,10 @@ class SessionEngine(BeforeStopPolicies):
             structured_output_pending=request.structured_output is not None,
         )
 
-        async def recovery_input_stays_private() -> bool:
-            # Recovery still owns deferred input while a model stage or tool
-            # round from the recovered boundary remains open.
-            if await self.session_store.load_active_model_completion_stage(session.id) is not None:
-                return True
-            _, open_round = await pending_round_reader.load_pending_tool_round(
-                self.session_store,
-                session.id,
-                redactor=self._secret_redactor,
-                consume_on_rejection=True,
-                runtime_session=session,
-            )
-            return open_round is not None
-
-        async def publish_recovery_input() -> None:
-            if await self._session_control.interrupt_requested(session.id):
-                await self._setup_failures.close_round_of_stop(session, invocation_context)
-            if not await recovery_input_stays_private():
-                await self.session_store.materialize_deferred_interaction_input(session.id)
-
         if continuing_recovery_boundary:
-            ledger.before_abandonment = publish_recovery_input
+            ledger.before_abandonment = lambda: self._setup_failures.publish_recovery_input(
+                session, invocation_context
+            )
         if egress_environment_handoff is not None:
             # Cutover already reopened the parked runner, but this invocation
             # claims it only during environment setup. Until then, any exit
@@ -5680,7 +5670,9 @@ class SessionEngine(BeforeStopPolicies):
                         ),
                         active_run=active_setup_run,
                         input_stays_private=(
-                            recovery_input_stays_private if continuing_recovery_boundary else None
+                            (lambda: self._setup_failures.recovery_input_stays_private(session))
+                            if continuing_recovery_boundary
+                            else None
                         ),
                     )
                 finally:

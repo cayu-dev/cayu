@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from cayu.runtime._recovery_ownership import RecoveryOwnership
     from cayu.runtime._session_finalization import SessionFinalization
     from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
+    from cayu.sessions._invocation_lifecycle import AdmitInvocationCommand
     from cayu.sessions.records import Session
     from cayu.sessions.store import SessionStore
 
@@ -273,6 +274,7 @@ class RunSettlement:
         target_active_profile: ActiveInvocationExecutionProfile,
         ledger_for: Callable[[Session], RunLedger],
         cancellation_baseline: int,
+        continued_admission: AdmitInvocationCommand | None = None,
     ) -> None:
         """Settle an admission whose call was interrupted after its commit.
 
@@ -299,6 +301,22 @@ class RunSettlement:
                 target_active_profile
             ):
                 return
+            if continued_admission is not None:
+                # A recovery resumes an existing interaction. The profile and epoch
+                # alone cannot distinguish two resumptions with different input.
+                from cayu.sessions._invocation_lifecycle import (
+                    InvocationLifecycleCommandConflict,
+                    replay_invocation_lifecycle_command_from_state,
+                )
+
+                try:
+                    receipt = replay_invocation_lifecycle_command_from_state(
+                        session, checkpoint, continued_admission
+                    )
+                except InvocationLifecycleCommandConflict:
+                    return
+                if receipt is None:
+                    return
             ledger = ledger_for(session)
             admitted.append(ledger)
             await self.settle(ledger, run_exit)

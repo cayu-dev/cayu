@@ -31,6 +31,7 @@ from cayu.runtime._session_outcome_publication import (
 )
 from cayu.runtime._terminal_event_publication import TerminalEventPublication
 from cayu.runtime._tool_round_executor import ToolRoundExecutor
+from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
 from cayu.vaults.redaction import SecretRedactor
@@ -61,6 +62,28 @@ class SetupFailurePublication:
     run_limit_controller: RunLimitController
     tool_round_executor: ToolRoundExecutor
     secret_redactor: SecretRedactor
+
+    async def recovery_input_stays_private(self, session: Session) -> bool:
+        # Recovery still owns deferred input while a model stage or tool
+        # round from the recovered boundary remains open.
+        if await self.session_store.load_active_model_completion_stage(session.id) is not None:
+            return True
+        _, open_round = await pending_round_reader.load_pending_tool_round(
+            self.session_store,
+            session.id,
+            redactor=self.secret_redactor,
+            consume_on_rejection=True,
+            runtime_session=session,
+        )
+        return open_round is not None
+
+    async def publish_recovery_input(
+        self, session: Session, invocation_context: InvocationContext
+    ) -> None:
+        if await self.session_control.interrupt_requested(session.id):
+            await self.close_round_of_stop(session, invocation_context)
+        if not await self.recovery_input_stays_private(session):
+            await self.session_store.materialize_deferred_interaction_input(session.id)
 
     async def publish(
         self,
