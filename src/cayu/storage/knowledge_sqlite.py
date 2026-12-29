@@ -315,6 +315,15 @@ _ENTRY_ID_LOOKUP_BATCH_SIZE = _EVIDENCE_ID_LOOKUP_BATCH_SIZE
 _SQLITE_MIN_REQUIRED_REVISION = KNOWLEDGE_MAINTENANCE_ERASURE_REVISION
 
 
+def _merge_text_index(connection: sqlite3.Connection) -> None:
+    # The full-text index only marks a deleted row until it merges. Its own `secure-delete`
+    # setting would be cheaper, but SQLite before 3.42 doesn't have it and can't read an
+    # index it was used on.
+    connection.execute(
+        "INSERT INTO cayu_knowledge_chunks_fts(cayu_knowledge_chunks_fts) VALUES ('optimize')"
+    )
+
+
 class SQLiteKnowledgeStore(KnowledgeStore):
     """SQLite-backed durable knowledge store with FTS5 keyword search."""
 
@@ -725,18 +734,27 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             ):
                 erased = delete()
                 if merge_index:
-                    # The full-text index only marks a deleted row until it merges. Its own
-                    # `secure-delete` setting would be cheaper, but SQLite before 3.42 doesn't
-                    # have it and can't read an index it was used on.
-                    connection.execute(
-                        "INSERT INTO cayu_knowledge_chunks_fts(cayu_knowledge_chunks_fts) "
-                        "VALUES ('optimize')"
-                    )
+                    _merge_text_index(connection)
                 return erased
 
         # Rewriting a large index takes seconds, which the event loop must not wait for.
         return await sqlite_connection._run_off_thread_with_connection_ownership(
             self._lock, self._connection, erase
+        )
+
+    async def merge_index(self) -> None:
+        """Merge the full-text index, so that it keeps nothing of deleted entries, as after
+        ``delete_entry(hard=True, merge_index=False)``. It deletes no entry."""
+
+        def merge(connection: sqlite3.Connection) -> None:
+            with (
+                sqlite_connection._overwriting_deleted(connection),
+                sqlite_connection._transaction(connection),
+            ):
+                _merge_text_index(connection)
+
+        await sqlite_connection._run_off_thread_with_connection_ownership(
+            self._lock, self._connection, merge
         )
 
     def _delete_entry_unlocked(

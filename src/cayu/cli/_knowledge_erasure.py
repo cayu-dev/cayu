@@ -68,6 +68,15 @@ def add_knowledge_delete_parser(commands: Any) -> None:
             "erasing here."
         ),
     )
+    delete.add_argument(
+        "--vacuum",
+        action="store_true",
+        help=(
+            "With --sqlite: rewrite the database's file afterwards, so that no old copy of the "
+            "text stays in it. Writers wait while it runs, and it needs free space for a copy "
+            "of the data. For an entry that is already erased it only does this."
+        ),
+    )
     mode = delete.add_mutually_exclusive_group()
     mode.add_argument(
         "--dry-run", action="store_true", help="Show what would go and stay; change nothing."
@@ -154,8 +163,8 @@ class _LocalStore:
     def __init__(self, target: SessionStoreTarget) -> None:
         self._target = target
         self.old_copies = (
-            "Old copies may still be in the database's file until it is rewritten (SQLite's "
-            "VACUUM), and in its backups."
+            "Old copies may still be in the database's file; run this again with --vacuum to "
+            "rewrite it. Its backups keep theirs."
             if target.postgres_dsn is None
             else "Old copies may still be in the database's files until its tables are "
             "rewritten (VACUUM FULL), and in its write-ahead log, replicas and backups."
@@ -228,10 +237,6 @@ class _LocalStore:
                     access_scope=scope,
                     every_status=True,
                 )
-            except KnowledgeRevisionConflict:
-                raise ValueError(
-                    "The entry changed since it was shown; nothing was erased."
-                ) from None
             finally:
                 if deliveries is not None:
                     await deliveries.close()
@@ -239,7 +244,71 @@ class _LocalStore:
                 await knowledge.close()
             return result.model_dump(mode="json")
 
-        return asyncio.run(run())
+        try:
+            return asyncio.run(run())
+        except KnowledgeRevisionConflict:
+            raise ValueError("The entry changed since it was shown; nothing was erased.") from None
+        except Exception as exc:
+            return self._cut_short(view, exc)
+
+    def _cut_short(self, view: dict[str, Any], exc: Exception) -> dict[str, Any]:
+        """The result of an erasure that failed after the entry went, with why in
+        ``unfinished``. Raises ``exc`` when the entry is still there."""
+
+        from cayu.cli.session import _safe_error
+
+        try:
+            now = self.preview(view["entry_id"])
+        except Exception:
+            now = None
+        if now is not None and now["erased"]:
+            return {
+                "entry_id": view["entry_id"],
+                "entry_erased": not view["erased"],
+                "flags_erased": max(0, view["removes"]["flags"] - now["removes"]["flags"]),
+                "proposals": now["erased_proposals"],
+                "old_copies_may_remain": True,
+                "unfinished": _safe_error(str(exc), self._target.postgres_dsn),
+            }
+        if now is not None and now["sha256"] == view["sha256"]:
+            raise exc
+        raise ValueError(
+            "Whether the entry was erased is unknown, and old copies of it may remain. Run the "
+            "command again: it finishes what is left, or says that the entry is already erased. "
+            f"What went wrong: {exc}"
+        ) from exc
+
+    def _merge_index(self) -> None:
+        """Drop what an earlier deletion only marked in the full-text index, which VACUUM
+        copies as it is. It erases no entry."""
+
+        from cayu.storage import SQLiteKnowledgeStore
+
+        path = self._target.sqlite_path
+        assert path is not None
+
+        async def merge() -> None:
+            store = SQLiteKnowledgeStore(path)
+            try:
+                await store.merge_index()
+            finally:
+                await store.close()
+
+        asyncio.run(merge())
+
+    def vacuum(self, *, merge_index: bool) -> dict[str, Any]:
+        """Rewrite the SQLite file. An ``error`` or ``note`` says that old copies can remain."""
+
+        from cayu.cli.storage import _vacuum_after_prune
+
+        path = str(self._target.sqlite_path)
+        try:
+            if merge_index:
+                self._merge_index()
+            return _vacuum_after_prune(path)
+        except Exception as exc:
+            # Whatever fails here, the entry is erased already, so its result is still due.
+            return {"path": path, "error": str(exc)}
 
     def close(self) -> None:
         pass
@@ -269,6 +338,12 @@ def _open(args: argparse.Namespace) -> _Api | _LocalStore:
     from cayu.cli._control_plane_actions import open_action_api
     from cayu.cli.store_targets import resolve_session_store_target
 
+    if args.vacuum and args.sqlite is None:
+        raise ValueError(
+            "--vacuum rewrites a local SQLite file, so it needs --sqlite. Nothing was erased."
+        )
+    if args.vacuum and args.dry_run:
+        raise ValueError("--vacuum rewrites the file, which --dry-run can't show.")
     if args.sqlite is None and args.postgres is None:
         return _Api(open_action_api(args))
     if args.server_url is not None or args.application is not None:
@@ -419,6 +494,11 @@ def _confirmed(entry_id: str) -> None:
 
 def _outcome(result: dict[str, Any], old_copies: str, removes: dict[str, Any]) -> str:
     entry_id = result["entry_id"]
+    if "unfinished" in result:
+        return (
+            f"Knowledge entry {entry_id} is erased from the store, but not everything about it "
+            f"may be: {result['unfinished']}. Run the command again to finish. {old_copies}"
+        )
     rest = [
         f"{count} {what}"
         for count, what in (
@@ -435,14 +515,25 @@ def _outcome(result: dict[str, Any], old_copies: str, removes: dict[str, Any]) -
         said = f"Knowledge entry {entry_id} was already gone; {_joined(rest)} are erased now."
     else:
         said = f"Knowledge entry {entry_id} was already erased from the store; nothing was left."
-    return f"{said} {old_copies}" if result["old_copies_may_remain"] else said
+    vacuum = result.get("vacuum")
+    if vacuum is None:
+        return f"{said} {old_copies}" if result["old_copies_may_remain"] else said
+    trouble = vacuum.get("error") or vacuum.get("note")
+    if trouble is None:
+        return (
+            f"{said} The database's file is rewritten without old copies; its backups keep theirs."
+        )
+    return (
+        f"{said} Old copies may still be in the database's file, which could not be fully "
+        f"rewritten: {trouble}. Stop what has the database open and run this again with --vacuum."
+    )
 
 
 def _joined(parts: list[str]) -> str:
     return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
 
 
-def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> None:
+def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> int:
     def show(text: str, stream: Any) -> None:
         print(terminal_safe(text), file=stream)
 
@@ -469,8 +560,9 @@ def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> None:
         )
     if args.dry_run:
         finish("preview", view, lambda: _described(view))
-        return
-    if _nothing_left(view):
+        return 0
+    nothing_left = _nothing_left(view)
+    if nothing_left:
         result = {
             "entry_id": args.entry_id,
             "entry_erased": False,
@@ -485,7 +577,15 @@ def _run(args: argparse.Namespace, target: _Api | _LocalStore) -> None:
         if not args.yes:
             _confirmed(args.entry_id)
         result = target.erase({**view, "sha256": args.sha256 or view["sha256"]}, args.reason)
+    unfinished = "unfinished" in result
+    if args.vacuum and isinstance(target, _LocalStore) and not unfinished:
+        # An erasure merges the index itself.
+        vacuum = target.vacuum(merge_index=nothing_left)
+        remains = "error" in vacuum or "note" in vacuum
+        result = {**result, "vacuum": vacuum, "old_copies_may_remain": remains}
     finish("result", result, lambda: [_outcome(result, target.old_copies, view["removes"])])
+    # The entry is erased, but not all that was asked for.
+    return 1 if unfinished or (args.vacuum and result["old_copies_may_remain"]) else 0
 
 
 def run_knowledge_delete(args: argparse.Namespace) -> int:
@@ -501,8 +601,7 @@ def run_knowledge_delete(args: argparse.Namespace) -> int:
         with output_destination(args.output, database=args.sqlite):
             try:
                 target = _open(args)
-                _run(args, target)
-                return 0
+                return _run(args, target)
             except OSError:
                 raise
             except Exception as exc:

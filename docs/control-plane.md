@@ -1606,7 +1606,11 @@ refuses unless you pass it. `--dry-run` only shows. It erases the revision it sh
 give `--sha256` with the digest `--dry-run` shows: another entry under the id then stays.
 When the database's files can still hold the old text, the result says so
 (`old_copies_may_remain` with `--json`). It works on a local store too, with `--sqlite` or
-`--postgres`. If it is cut short, run it again.
+`--postgres`. If it is cut short, run it again; when a local store fails after the entry went,
+the result says why (`unfinished` with `--json`) and the command exits with 1. With `--sqlite`,
+`--vacuum` then rewrites the file, so that no old copy stays in it; it does the same for an entry
+that is already erased. It exits with 1 when the file couldn't be fully rewritten, for example
+because another process kept it open.
 
 Prune removes the entries whose `expires_at` has passed, through `POST /api/knowledge/prune`.
 It needs `--dry-run`, which prints how many it would remove and changes nothing, or

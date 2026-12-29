@@ -974,7 +974,9 @@ up, asks for the entry's id, and erases it, on a running agent or a local store
 
 **Old bytes in the database's files.** `result.old_copies_may_remain` is true for SQLite and
 PostgreSQL. On SQLite the erasure overwrites what it deletes and merges the full-text index, but
-copies that earlier edits freed stay in the file until it is rewritten (`VACUUM`), and the
+copies that earlier edits freed stay in the file until it is rewritten (`cayu knowledge delete
+ENTRY_ID --hard --sqlite PATH --vacuum`, also after the erasure; see
+[reclaiming disk space](storage-retention.md#reclaiming-disk-space) for what it needs), and the
 write-ahead log holds old pages until it is checkpointed and written over. On PostgreSQL the
 bytes stay in the table's files, also after a plain `VACUUM`, and in the write-ahead log, its
 archives and replicas. `VACUUM FULL` rewrites the files; it locks each table while it runs, so it

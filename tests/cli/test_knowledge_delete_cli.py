@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -34,6 +35,8 @@ from cayu.notices import InMemoryNoticeStore
 from cayu.storage import SQLiteAgentWorkContextStore, SQLiteKnowledgeStore, SQLiteSessionStore
 from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 from cayu.storage.notices_sqlite import SQLiteNoticeStore
+
+_TEXT = "Returns within 30 days."
 
 
 class _Terminal(io.StringIO):
@@ -160,6 +163,9 @@ def test_what_a_pruned_entry_left_is_erased(database, capsys) -> None:  # noqa: 
     code, out, _ = _delete(capsys, *target, "--dry-run")
     assert code == 0 and "offer was pruned when it expired" in out
     assert "1 activation receipt(s), which repeat it" in out
+    # What the prune left isn't erased unasked, also when only --vacuum was meant.
+    code, _, err = _delete(capsys, *target, "--vacuum")
+    assert code == 1 and "no terminal to ask on; nothing was erased" in err
     code, out, _ = _delete(capsys, *target, "--yes")
     assert code == 0
     assert "already gone; 0 flag(s) and 1 activation receipt(s) are erased now." in out
@@ -215,6 +221,159 @@ def test_a_proposal_that_outlived_the_entry_is_not_nothing(database, capsys) -> 
     assert (code, err) == (0, "")
     (kept,) = json.loads(out)["result"]["proposals"]
     assert kept["proposal_id"] == proposal.id
+
+
+def _leave_a_copy(path: Path) -> None:
+    """Free pages that hold the entry's text, as edits from before leave them."""
+
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA secure_delete = 0")
+    connection.execute("CREATE TABLE left_behind (text TEXT)")
+    connection.execute("INSERT INTO left_behind VALUES (?)", (f"{_TEXT} " * 400,))
+    connection.commit()
+    connection.execute("DROP TABLE left_behind")
+    connection.commit()
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+
+
+def test_vacuum_leaves_no_old_copy_in_the_file(database, capsys) -> None:  # noqa: F811
+    target = ("returns", "--hard", "--sqlite", str(database), "--yes")
+    _leave_a_copy(database)
+    assert _delete(capsys, *target)[0] == 0
+    assert _TEXT.encode() in database.read_bytes()
+    # After the erasure too, without a question: nothing more is erased.
+    code, out, err = _delete(capsys, *target[:-1], "--vacuum", "--json")
+    result = json.loads(out)["result"]
+    assert (code, err, result["old_copies_may_remain"]) == (0, "", False)
+    for path in (database, Path(f"{database}-wal")):
+        assert not path.exists() or _TEXT.encode() not in path.read_bytes()
+
+
+def test_vacuum_alone_erases_nothing(database, capsys, monkeypatch) -> None:  # noqa: F811
+    """What an erasure only marked in the search index goes; an entry created under the same id
+    after the preview stays."""
+
+    from cayu.cli import _knowledge_erasure as erasure
+
+    async def in_store(does) -> None:
+        store = SQLiteKnowledgeStore(database, access_scope=SCOPE)
+        try:
+            await does(store)
+        finally:
+            await store.close()
+
+    def indexed(word: bytes) -> bool:
+        connection = sqlite3.connect(database)
+        try:
+            blocks = connection.execute("SELECT block FROM cayu_knowledge_chunks_fts_data")
+            return any(word in block for (block,) in blocks)
+        finally:
+            connection.close()
+
+    def note(text: str) -> KnowledgeEntry:
+        return KnowledgeEntry(id="note", namespace="support", text=text)
+
+    async def erase_without_merging(store) -> None:
+        await store.create_entry(note("quetzalcoatlus"))
+        await store.delete_entry("note", expected_revision=1, hard=True, merge_index=False)
+
+    asyncio.run(in_store(erase_without_merging))
+    assert indexed(b"quetzalcoatlus")
+    read = erasure._LocalStore.preview
+
+    def preview(self, entry_id: str):
+        view = read(self, entry_id)
+        asyncio.run(in_store(lambda store: store.create_entry(note("Made anew."))))
+        return view
+
+    monkeypatch.setattr(erasure._LocalStore, "preview", preview)
+    target = ("note", "--hard", "--sqlite", str(database), "--vacuum")
+    code, out, err = _delete(capsys, *target)
+    assert (code, err) == (0, "") and "nothing was left" in out
+    assert _entry(database, "note")[0].text == "Made anew."
+    assert not indexed(b"quetzalcoatlus")
+
+
+def test_vacuum_says_when_old_copies_can_remain(database, capsys, monkeypatch) -> None:  # noqa: F811
+    from cayu.cli import storage
+
+    def locked(path: Path) -> dict[str, object]:
+        raise sqlite3.OperationalError("database is locked")
+
+    target = ("returns", "--hard", "--sqlite", str(database), "--yes", "--vacuum")
+    monkeypatch.setattr(storage, "vacuum_sqlite_database", locked)
+    code, out, _ = _delete(capsys, *target)
+    assert code == 1 and "are erased from the store. Old copies may still be" in out
+    assert "database is locked" in out
+    monkeypatch.setattr(storage, "vacuum_sqlite_database", lambda path: {"note": "a reader"})
+    code, out, _ = _delete(capsys, *target, "--json")
+    assert code == 1 and json.loads(out)["result"]["old_copies_may_remain"] is True
+
+
+def test_vacuum_says_when_the_search_index_is_locked(database, capsys, monkeypatch) -> None:  # noqa: F811
+    """The entry is erased already, and another program writes while the index is merged."""
+
+    from cayu.cli import storage
+
+    target = ("returns", "--hard", "--sqlite", str(database))
+    assert _delete(capsys, *target, "--yes")[0] == 0
+
+    async def locked(self) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(SQLiteKnowledgeStore, "merge_index", locked)
+    # The file isn't rewritten with an index that still holds the text.
+    monkeypatch.setattr(storage, "vacuum_sqlite_database", lambda path: pytest.fail("rewritten"))
+    code, out, err = _delete(capsys, *target, "--vacuum", "--json")
+    result = json.loads(out)["result"]
+    assert (code, err, result["old_copies_may_remain"]) == (1, "", True)
+    assert result["vacuum"] == {"path": str(database), "error": "database is locked"}
+
+
+@pytest.mark.parametrize("vacuum", [(), ("--vacuum",)])
+def test_an_erasure_cut_short_says_that_old_copies_can_remain(
+    database,  # noqa: F811
+    capsys,
+    monkeypatch,
+    vacuum,
+) -> None:
+    from cayu.cli import storage
+    from cayu.knowledge.flags import StoreFlags
+
+    target = ("returns", "--hard", "--sqlite", str(database), "--yes", *vacuum)
+
+    async def locked(self, entry_id: str) -> int:
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(StoreFlags, "erase", locked)
+        patched.setattr(storage, "vacuum_sqlite_database", lambda path: pytest.fail("too early"))
+        code, out, _ = _delete(capsys, *target, "--json")
+    result = json.loads(out)["result"]
+    assert code == 1 and _entry(database, "returns")[0] is None
+    assert (result["entry_erased"], result["flags_erased"]) == (True, 0)
+    assert (result["old_copies_may_remain"], result["unfinished"]) == (True, "database is locked")
+    # The same command finishes it.
+    code, out, _ = _delete(capsys, *target)
+    assert code == 0 and "was already gone; 1 flag(s) are erased now" in out
+
+
+def test_an_erasure_that_never_began_is_an_error(database, capsys, monkeypatch) -> None:  # noqa: F811
+    async def locked(self, entry_id: str, **options) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(SQLiteKnowledgeStore, "delete_entry", locked)
+    target = ("returns", "--hard", "--sqlite", str(database), "--yes", "--vacuum", "--json")
+    code, out, _ = _delete(capsys, *target)
+    assert code == 1 and json.loads(out)["error"] == {"message": "database is locked"}
+    assert _entry(database, "returns")[0] is not None
+
+
+def test_vacuum_is_for_a_local_sqlite_file(capsys) -> None:
+    for where in (("--application", "a"), ("--postgres", "postgresql://localhost/none")):
+        code, _, err = _delete(capsys, "returns", "--hard", "--yes", "--vacuum", *where)
+        assert code == 1 and "needs --sqlite" in err
 
 
 def test_it_needs_hard_and_an_entry_that_exists(database, capsys) -> None:  # noqa: F811
