@@ -2717,9 +2717,13 @@ class InMemoryBudgetStore(BudgetStore):
     """In-memory budget store for tests and local apps."""
 
     def __init__(self) -> None:
-        from cayu.runtime._cost_accounting_refresh import CostAccountingAuthority
+        from cayu.runtime._cost_accounting_refresh import (
+            CostAccountingAuthority,
+            CostBaselineCache,
+        )
 
         self._cost_accounting_authority = CostAccountingAuthority()
+        self._cost_baselines = CostBaselineCache()
         self._events: list[Event] = []
         self._events_by_id: dict[tuple[str, str], Event] = {}
         from cayu.runtime._cost_accounting_index import CostEventIndex
@@ -2788,18 +2792,28 @@ class InMemoryBudgetStore(BudgetStore):
             cost_accounting_query,
             cost_pending_events,
         )
-        from cayu.runtime._cost_accounting_refresh import CostAccountingRead
+        from cayu.runtime._cost_accounting_refresh import (
+            CostAccountingRead,
+            cost_accounting_cursor,
+        )
         from cayu.sessions.event_queries import _event_record_matches
 
         if scope == "causal":
             raise ValueError(
                 "InMemoryBudgetStore cannot resolve causal budget scope. Use SessionBudgetStore."
             )
+        if previous is not None and type(previous) is not CostAccountingSnapshot:
+            raise TypeError("previous must be a CostAccountingSnapshot.")
+        copied_window = copy_budget_window(window)
         query = cost_accounting_query(
-            _budget_cost_query(scope=scope, key=key, window=window, now=now)
+            _budget_cost_query(scope=scope, key=key, window=copied_window, now=now)
         )
         pending = cost_pending_events(query, additional_events)
         kinds = frozenset(str(kind) for kind in COST_EVENT_TYPES)
+        pricing_snapshot, normalized_currency, base_cursor = cost_accounting_cursor(
+            query, pricing, currency, reported_charges
+        )
+        window_key = copied_window.storage_key
         async with self._lock:
             pending = tuple(
                 event
@@ -2807,15 +2821,22 @@ class InMemoryBudgetStore(BudgetStore):
                 if (existing := self._events_by_id.get((event.session_id, event.id))) is None
                 or not cost_pending_events(query, (existing,))
             )
+            selected_previous = self._cost_baselines.select(
+                query,
+                cursor=base_cursor,
+                authority=self._cost_accounting_authority,
+                caller_previous=previous,
+            )
             reducer = CostAccountingRead(
                 query,
-                pricing,
-                currency=currency,
+                pricing_snapshot,
+                currency=normalized_currency,
                 additional_events=pending,
-                previous=previous,
+                previous=selected_previous,
                 reported_charges=reported_charges,
                 authority=self._cost_accounting_authority,
                 through_sequence=len(self._events),
+                _pricing_is_snapshot=True,
             )
             scanned = 0
             for _group_key, records in self._cost_event_index.groups(reducer):
@@ -2834,7 +2855,9 @@ class InMemoryBudgetStore(BudgetStore):
                             frozenset(),
                         ):
                             reducer.add(sequence, event)
-            return reducer.snapshot()
+            snapshot = reducer.snapshot()
+            self._cost_baselines.remember(snapshot, window_key=window_key)
+            return snapshot
 
 
 class SessionBudgetStore(BudgetStore):
@@ -2911,14 +2934,19 @@ class SessionBudgetStore(BudgetStore):
         previous: CostAccountingSnapshot | None = None,
         reported_charges: bool = False,
     ) -> CostAccountingSnapshot:
-        return await self._session_store.read_cost_accounting(
-            _budget_cost_query(scope=scope, key=key, window=window, now=now),
-            pricing,
-            currency=currency,
-            additional_events=additional_events,
-            previous=previous,
-            **({"reported_charges": True} if reported_charges else {}),
-        )
+        from cayu.runtime._cost_accounting_refresh import budget_cost_window
+
+        copied_window = copy_budget_window(window)
+        query = _budget_cost_query(scope=scope, key=key, window=copied_window, now=now)
+        with budget_cost_window(copied_window.storage_key):
+            return await self._session_store.read_cost_accounting(
+                query,
+                pricing,
+                currency=currency,
+                additional_events=additional_events,
+                previous=previous,
+                **({"reported_charges": True} if reported_charges else {}),
+            )
 
 
 def _budget_cost_query(

@@ -112,6 +112,7 @@ from cayu.storage import _session_summary_rows as summary_rows
 from cayu.storage._accounting_schema import INTERRUPTED_ACCOUNTING_REVISION
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._context_selection_fence import PostgresContextSelectionFenceMixin
+from cayu.storage._cost_checkpoint_schema import COST_CHECKPOINT_REVISION
 from cayu.storage._creation_fence import PostgresCreationFenceMixin
 from cayu.storage._diagnostic_inspection import alias_keyring_optional
 from cayu.storage._event_chain import EventChainVerification
@@ -532,6 +533,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     WORKSPACE_CLAIMS_REVISION,
     FAILED_SESSION_LOOK_REVISION,
     INTERRUPTED_SESSION_WORK_REVISION,
+    COST_CHECKPOINT_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY
@@ -7054,6 +7056,7 @@ class PostgresSessionStore(
             without_reservation_for=without_reservation_for,
             reserved_for=reserved_for,
             reported_charges=reported_charges,
+            persist_checkpoints=not (self._read_only or self._alias_keyring_optional),
         )
 
     async def fold_event_snapshot(

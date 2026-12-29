@@ -61,7 +61,10 @@ from cayu.workflows.base import WORKFLOW_ATTEMPT_EVENT_TYPE
 
 if TYPE_CHECKING:
     from cayu.runtime._cost_accounting_index import CostEventIndex
-    from cayu.runtime._cost_accounting_refresh import CostAccountingAuthority
+    from cayu.runtime._cost_accounting_refresh import (
+        CostAccountingAuthority,
+        CostCheckpointMemoryCache,
+    )
     from cayu.runtime._usage_accounting import SessionUsageCache
 
 
@@ -93,6 +96,7 @@ class MemoryEventReadState(NamedTuple):
     workflow_attempt_event_records: dict[tuple[str, str], list[EventRecord]]
     workflow_fenced_step_event_records: dict[tuple[str, str, str, str], list[EventRecord]]
     workflow_step_event_records: dict[tuple[str, str, str, str, str], list[EventRecord]]
+    cost_checkpoints: CostCheckpointMemoryCache | None = None
 
 
 LockedEventRead = Callable[[], AbstractAsyncContextManager[MemoryEventReadState]]
@@ -328,10 +332,22 @@ async def read_cost_accounting(
         require_cost_read_filters,
         require_no_pending_for_reservation_filter,
     )
-    from cayu.runtime._cost_accounting_refresh import CostAccountingRead
+    from cayu.runtime._cost_accounting_refresh import (
+        CostAccountingRead,
+        build_pending_checkpoint_write,
+        cost_accounting_cursor,
+        cost_checkpoint_persist_window_key,
+        cost_checkpoint_scope_eligible,
+        select_cost_checkpoint_baseline,
+    )
+    from cayu.sessions._access_rules import _query_bounds
     from cayu.sessions._fork_controller_bounds import fork_lineage_owned_by
     from cayu.sessions.fork_overlays import resolve_fork_lineage
 
+    if type(details) is not bool or type(by_session) is not bool:
+        raise TypeError("Cost accounting output flags must be bools.")
+    if previous is not None and type(previous) is not CostAccountingSnapshot:
+        raise TypeError("previous must be a CostAccountingSnapshot.")
     query = cost_accounting_query(query)
     pending = cost_pending_events(query, additional_events)
     event_types = frozenset(str(kind) for kind in query.event_types)
@@ -343,9 +359,19 @@ async def read_cost_accounting(
     )
     reservation_filter = without_reservation_for or reserved_for
     filtered = fork_lineage_owner is not None or reservation_filter is not None
-    if filtered:
-        # A filtered read never refreshes another read's snapshot.
+    bounded = _query_bounds.get() is not None
+    no_cursor = filtered or bounded or bool(query.labels)
+    if no_cursor:
+        # Filtered, access-bounded, or label-matched reads depend on predicates
+        # outside the cursor's scope or mutable session labels.
         previous = None
+    pricing_snapshot, normalized_currency, base_cursor = cost_accounting_cursor(
+        query, pricing, currency, reported_charges
+    )
+    eligible = cost_checkpoint_scope_eligible(
+        query, details=details, by_session=by_session, filtered=filtered
+    )
+    persist_window_key = cost_checkpoint_persist_window_key(query) if eligible else None
     async with read() as state:
         owned: dict[str, bool] = {}
 
@@ -404,19 +430,42 @@ async def read_cost_accounting(
             else len(boundary_records)
         )
         through_sequence = boundary_records[boundary_end - 1].sequence if boundary_end else 0
+        selected_previous = previous
+        existing_target = None
+        if eligible and state.cost_checkpoints is not None:
+            cached = state.cost_checkpoints.load(
+                base_cursor.scope_digest,
+                base_cursor.pricing_digest,
+                state.accounting_generation,
+            )
+            selected_previous = select_cost_checkpoint_baseline(
+                query,
+                cursor=base_cursor.model_copy(update={"generation": state.accounting_generation}),
+                authority=state.cost_accounting_authority,
+                caller_previous=previous,
+                checkpoints=cached,
+            )
+            if persist_window_key is not None:
+                existing_target = state.cost_checkpoints.target(
+                    base_cursor.scope_digest,
+                    base_cursor.pricing_digest,
+                    persist_window_key,
+                    state.accounting_generation,
+                )
         reducer = CostAccountingRead(
             query,
-            pricing,
-            currency=currency,
+            pricing_snapshot,
+            currency=normalized_currency,
             reported_charges=reported_charges,
             details=details,
             max_detail_bytes=max_detail_bytes,
-            previous=previous,
+            previous=selected_previous,
             generation=state.accounting_generation,
             through_sequence=through_sequence,
             authority=state.cost_accounting_authority,
             by_session=by_session,
             additional_events=pending,
+            _pricing_is_snapshot=True,
         )
         scanned = 0
         session_matches = _session_matcher(query, state)
@@ -448,7 +497,15 @@ async def read_cost_accounting(
                     ):
                         reducer.add(record.sequence, record.event)
         snapshot = reducer.snapshot()
-        return snapshot if not filtered else snapshot.model_copy(update={"cursor": None})
+        if eligible and state.cost_checkpoints is not None:
+            pending_write = build_pending_checkpoint_write(
+                snapshot,
+                persist_window_key=persist_window_key,
+                existing_target=existing_target,
+            )
+            if pending_write is not None:
+                state.cost_checkpoints.store(pending_write.checkpoint)
+        return snapshot if not no_cursor else snapshot.model_copy(update={"cursor": None})
 
 
 def reserved_attempts(records, budget_limit_id: str) -> frozenset[str]:

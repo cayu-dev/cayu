@@ -6,39 +6,16 @@ from bisect import bisect_left, insort_right
 from collections import OrderedDict
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from cayu.runtime._cost_accounting import COST_EVENT_TYPES, CostGroupKey, cost_group_key
+from cayu.runtime._cost_accounting_refresh import window_changes
 
 if TYPE_CHECKING:
     from cayu.runtime._cost_accounting_refresh import CostAccountingRead
     from cayu.sessions.records import EventRecord
 
 TimeEntry = tuple[datetime, int, CostGroupKey, "EventRecord"]
-
-
-def _window_changes(
-    read: CostAccountingRead,
-) -> tuple[tuple[datetime | None, datetime | None], ...]:
-    old, new = read.old_query, read.query
-    endpoints = sorted(
-        {value for value in (old.since, old.until, new.since, new.until) if value is not None}
-    )
-    boundaries = [None, *endpoints, None]
-    intervals = []
-
-    def included(since, until, lower, upper):
-        return (since is None or (lower is not None and lower >= since)) and (
-            until is None or (upper is not None and upper <= until)
-        )
-
-    for lower, upper in pairwise(boundaries):
-        if included(old.since, old.until, lower, upper) != included(
-            new.since, new.until, lower, upper
-        ):
-            intervals.append((lower, upper))
-    return tuple(intervals)
 
 
 def _position(entries: list[TimeEntry], at: datetime | None, *, end: bool = False) -> int:
@@ -91,7 +68,7 @@ class CostEventIndex:
             if records[-1].sequence <= previous:
                 break
             yield key, records
-        intervals = _window_changes(read)
+        intervals = window_changes(read)
         for lower, upper in intervals:
             start = _position(self._timestamps, lower)
             end = _position(self._timestamps, upper, end=True)

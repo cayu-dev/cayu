@@ -37,6 +37,10 @@ from cayu.storage._completion_evaluation_schema import SQLITE_COMPLETION_EVALUAT
 from cayu.storage._completion_verifier_dispatch_schema import (
     SQLITE_COMPLETION_VERIFIER_DISPATCH_DDL,
 )
+from cayu.storage._cost_checkpoint_schema import (
+    COST_CHECKPOINT_REVISION,
+    SQLITE_COST_CHECKPOINT_DDL,
+)
 from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION, SQLITE_DISPATCH_ORDER_DDL
 from cayu.storage._eval_trial_slot_schema import SQLITE_EVAL_RUN_TRIAL_SLOT_DDL
 from cayu.storage._eval_view_summary_schema import (
@@ -1002,6 +1006,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     FAILED_SESSION_LOOK_REVISION: SQLITE_FAILED_SESSION_LOOK_DDL,
     # Partial indexes for interrupted sessions with pending sweep work or unresolved tool effects.
     INTERRUPTED_SESSION_WORK_REVISION: SQLITE_INTERRUPTED_SESSION_WORK_DDL,
+    # Durable aggregate cost checkpoints per scope, price book, and budget window.
+    COST_CHECKPOINT_REVISION: SQLITE_COST_CHECKPOINT_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: f"{SQLITE_KNOWLEDGE_ERASURE_DDL}\n{NOTICE_ERASURE_DDL};\n",

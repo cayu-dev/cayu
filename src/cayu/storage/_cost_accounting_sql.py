@@ -104,20 +104,35 @@ def changed_cost_groups_statement(
     dialect: session_sql.SessionStoreSqlDialect,
     extra_clauses: Sequence[session_sql.SqlClause] = (),
 ) -> tuple[str, tuple[object, ...]]:
+    from cayu.runtime._cost_accounting import COST_EVENT_TYPES
+    from cayu.runtime._cost_accounting_refresh import window_changes
     from cayu.sessions.event_queries import copy_event_query
 
     assert read.previous is not None
     previous = read.previous.through_sequence
     postgres = dialect.placeholder == "%s"
-    if read.query.since == read.old_query.since and read.query.until == read.old_query.until:
-        query = copy_event_query(
-            read.query, update={"after_sequence": max(read.query.after_sequence or 0, previous)}
-        )
-        plan = session_sql.build_accounting_event_query_sql(
-            query, dialect=dialect, extra_after_sequence_clauses=extra_clauses
-        )
-        where, params = plan.where_sql, plan.params
-    else:
+    attempt, attempt_params = _attempt_expression(postgres)
+    branches: list[str] = []
+    params: list[object] = []
+
+    new_query = copy_event_query(
+        read.query, update={"after_sequence": max(read.query.after_sequence or 0, previous)}
+    )
+    new_plan = session_sql.build_accounting_event_query_sql(
+        new_query, dialect=dialect, extra_after_sequence_clauses=extra_clauses
+    )
+    new_source = (
+        "cayu_events" if postgres else "cayu_events INDEXED BY idx_cayu_events_cost_sequence"
+    )
+    branches.append(
+        f"SELECT cayu_events.session_id, cayu_events.event_id, {attempt} AS cost_attempt "
+        f"FROM {new_source} JOIN cayu_sessions ON cayu_sessions.id = cayu_events.session_id "
+        f"WHERE ({new_plan.where_sql.removeprefix('WHERE ')}) AND {COST_EVENT_PREDICATE}"
+    )
+    params.extend(attempt_params)
+    params.extend(new_plan.params)
+
+    if read.query.since != read.old_query.since or read.query.until != read.old_query.until:
         before = None if previous == MAX_DURABLE_JSON_INTEGER else previous + 1
         if read.old_query.before_sequence is not None:
             before = (
@@ -125,43 +140,48 @@ def changed_cost_groups_statement(
                 if before is not None
                 else read.old_query.before_sequence
             )
-        old = session_sql.build_accounting_event_query_sql(
-            copy_event_query(read.old_query, update={"before_sequence": before}),
-            dialect=dialect,
-            extra_after_sequence_clauses=extra_clauses,
-        )
-        new = session_sql.build_accounting_event_query_sql(
-            read.query, dialect=dialect, extra_after_sequence_clauses=extra_clauses
-        )
-        old_condition, new_condition = (
-            old.where_sql.removeprefix("WHERE "),
-            new.where_sql.removeprefix("WHERE "),
-        )
-        where = (
-            f"WHERE (({new_condition}) AND cayu_events.sequence > {dialect.placeholder}) "
-            f"OR (({old_condition}) AND NOT ({new_condition})) "
-            f"OR (({new_condition}) AND NOT ({old_condition}))"
-        )
-        params = (*new.params, previous, *old.params, *new.params, *new.params, *old.params)
-    source = "cayu_events"
-    if (
-        not postgres
-        and read.query.since == read.old_query.since
-        and read.query.until == read.old_query.until
-    ):
-        source += " INDEXED BY idx_cayu_events_cost_sequence"
-    where = f"WHERE ({where.removeprefix('WHERE ')}) AND {COST_EVENT_PREDICATE}"
-    attempt, attempt_params = _attempt_expression(postgres)
+        for lower, upper in window_changes(read):
+            interval_update: dict[str, object] = {
+                "since": lower,
+                "until": upper,
+                "before_sequence": before,
+            }
+            if not read.query.event_types:
+                interval_update["event_types"] = COST_EVENT_TYPES
+            interval_query = copy_event_query(read.query, update=interval_update)
+            interval_plan = session_sql.build_accounting_event_query_sql(
+                interval_query,
+                dialect=dialect,
+                extra_after_sequence_clauses=extra_clauses,
+            )
+            interval_source = "cayu_events"
+            if (
+                not postgres
+                and (lower is not None or upper is not None)
+                and interval_query.session_id is None
+                and not interval_query.session_ids
+                and interval_query.event_id is None
+                and interval_query.interaction_id is None
+            ):
+                interval_source = "cayu_events INDEXED BY idx_cayu_events_type_timestamp"
+            branches.append(
+                f"SELECT cayu_events.session_id, cayu_events.event_id, {attempt} AS cost_attempt "
+                f"FROM {interval_source} "
+                "JOIN cayu_sessions ON cayu_sessions.id = cayu_events.session_id "
+                f"{interval_plan.where_sql}"
+            )
+            params.extend(attempt_params)
+            params.extend(interval_plan.params)
+
     # DISTINCT executes in the database; the client receives only a bounded page
     # of identities even when every historical attempt expires in one refresh.
     collation = '"C"' if postgres else "BINARY"
+    union_sql = " UNION ALL ".join(branches)
     return (
         f"SELECT DISTINCT session_id COLLATE {collation}, cost_attempt COLLATE {collation}, "
         f"(CASE WHEN cost_attempt IS NULL THEN event_id ELSE NULL END) COLLATE {collation} AS standalone_id FROM ("
-        f"SELECT cayu_events.session_id, cayu_events.event_id, {attempt} AS cost_attempt "
-        f"FROM {source} JOIN cayu_sessions ON cayu_sessions.id = cayu_events.session_id "
-        f"{where}) AS changed_cost_events",
-        (*attempt_params, *params),
+        f"{union_sql}) AS changed_cost_events",
+        tuple(params),
     )
 
 

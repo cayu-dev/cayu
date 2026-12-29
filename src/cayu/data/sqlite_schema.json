@@ -1,5 +1,5 @@
 {
-  "revision": 192,
+  "revision": 193,
   "statements": [
     "CREATE TABLE cayu_schema_migrations (\n        revision INTEGER PRIMARY KEY,\n        kind TEXT NOT NULL,\n        compatible_from INTEGER NOT NULL,\n        checksum TEXT,\n        applied_at TEXT NOT NULL\n    )",
     "CREATE TABLE cayu_sessions (\n        id TEXT PRIMARY KEY,\n        instance_id TEXT NOT NULL UNIQUE,\n        agent_name TEXT NOT NULL,\n        provider_name TEXT NOT NULL,\n        model TEXT NOT NULL,\n        parent_session_id TEXT REFERENCES cayu_sessions(id) ON DELETE SET NULL,\n        causal_budget_id TEXT NOT NULL,\n        runtime_name TEXT NOT NULL,\n        runtime_version TEXT,\n        environment_name TEXT,\n        status TEXT NOT NULL,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL,\n        last_activity_at TEXT NOT NULL,\n        run_epoch INTEGER NOT NULL DEFAULT 0,\n        transcript_seq INTEGER NOT NULL DEFAULT 0,\n        invocation_json TEXT NOT NULL,\n        metadata_json TEXT NOT NULL\n    , failure_look INTEGER NOT NULL DEFAULT 0)",
@@ -577,7 +577,8 @@
     "CREATE TRIGGER cayu_failure_look_checkpoint_delete\nAFTER DELETE ON cayu_checkpoints\nFOR EACH ROW\nBEGIN\n    UPDATE cayu_sessions SET failure_look = 0\n    WHERE id = OLD.session_id AND failure_look <> 0;\nEND",
     "CREATE TRIGGER cayu_failure_look_session_update\nAFTER UPDATE OF status, run_epoch ON cayu_sessions\nFOR EACH ROW\nWHEN NEW.failure_look <> 0\n    AND (OLD.status <> NEW.status OR OLD.run_epoch <> NEW.run_epoch)\nBEGIN\n    UPDATE cayu_sessions SET failure_look = 0 WHERE id = NEW.id;\nEND",
     "CREATE INDEX idx_cayu_checkpoints_interrupted_work\n    ON cayu_checkpoints(session_id)\n    WHERE json_type(state_json, '$.pending_session_interrupt') IS NOT NULL\n    OR json_type(state_json, '$.pending_completion_finalization.discarded') IS NOT NULL\n    OR json_type(state_json, '$.approval_resolution_intent') IS NOT NULL\n    OR json_type(state_json, '$.held_tool_calls_taken') IS NOT NULL\n    OR (\n        json_type(state_json, '$.unsaved_bind.owed_after_stop') = 'true'\n        AND json_type(state_json, '$.unsaved_bind.reattaches') IS NOT 'false'\n    )",
-    "CREATE INDEX idx_cayu_session_operations_unresolved_tool_effect\n    ON cayu_session_operations(session_id)\n    WHERE substr(idempotency_key, 1, 15) = 'tool-effect:v1:' AND json_extract(record_json, '$.state') IN ('executing', 'outcome_unknown')"
+    "CREATE INDEX idx_cayu_session_operations_unresolved_tool_effect\n    ON cayu_session_operations(session_id)\n    WHERE substr(idempotency_key, 1, 15) = 'tool-effect:v1:' AND json_extract(record_json, '$.state') IN ('executing', 'outcome_unknown')",
+    "CREATE TABLE cayu_cost_checkpoints (\n        scope_digest TEXT NOT NULL,\n        pricing_digest TEXT NOT NULL,\n        window_key TEXT NOT NULL,\n        checkpoint_version INTEGER NOT NULL,\n        generation INTEGER NOT NULL,\n        window_since TEXT,\n        window_until TEXT,\n        through_sequence INTEGER NOT NULL,\n        totals_json TEXT NOT NULL,\n        PRIMARY KEY (scope_digest, pricing_digest, window_key)\n    )"
   ],
   "rows": [
     {

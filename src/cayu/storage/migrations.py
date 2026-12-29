@@ -39,6 +39,7 @@ from cayu.storage._accounting_schema import INTERRUPTED_ACCOUNTING_REVISION
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._budget_amount_schema import BUDGET_AMOUNT_REVISION
 from cayu.storage._budget_set_amount_schema import SET_BUDGET_AMOUNT_REVISION
+from cayu.storage._cost_checkpoint_schema import COST_CHECKPOINT_REVISION
 from cayu.storage._dispatch_order_schema import DISPATCH_ORDER_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
@@ -1069,6 +1070,14 @@ REVISIONS: tuple[Revision, ...] = (
     # checkpoints. Purely additive; older binaries maintain both indexes automatically.
     Revision(
         revision=INTERRUPTED_SESSION_WORK_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_cost_checkpoints keeps durable aggregate cost totals per scope, price book,
+    # and budget window so repeated budget checks across turns and processes only
+    # reprice events since the last checkpoint. Older binaries never read or write it.
+    Revision(
+        revision=COST_CHECKPOINT_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

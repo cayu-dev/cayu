@@ -43,6 +43,10 @@ from cayu.storage._completion_evaluation_schema import POSTGRES_COMPLETION_EVALU
 from cayu.storage._completion_verifier_dispatch_schema import (
     POSTGRES_COMPLETION_VERIFIER_DISPATCH_DDL,
 )
+from cayu.storage._cost_checkpoint_schema import (
+    COST_CHECKPOINT_REVISION,
+    POSTGRES_COST_CHECKPOINT_DDL,
+)
 from cayu.storage._dispatch_order_schema import (
     DISPATCH_ORDER_INDEX,
     DISPATCH_ORDER_REVISION,
@@ -1231,6 +1235,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     FAILED_SESSION_LOOK_REVISION: POSTGRES_FAILED_SESSION_LOOK_DDL,
     # Partial indexes for interrupted-session sweep work are built concurrently, below.
     INTERRUPTED_SESSION_WORK_REVISION: (),
+    # Durable aggregate cost checkpoints per scope, price book, and budget window.
+    COST_CHECKPOINT_REVISION: POSTGRES_COST_CHECKPOINT_DDL,
     # Who erased a knowledge entry for good, and why, and the highest occurrence of any
     # erased notice.
     KNOWLEDGE_ERASURE_REVISION: (*POSTGRES_KNOWLEDGE_ERASURE_DDL, NOTICE_ERASURE_DDL),

@@ -83,11 +83,17 @@ def test_postgres_cross_session_costs_include_visible_spend_and_late_lower_seque
                         EventQuery(session_id=later.id), _pricing()
                     )
                     first = await tracker.cost_snapshot("review", "global", read)
-                    assert tracker._cost_snapshots == {}
                     assert first.totals.model_steps == 2
                     assert first.totals.unpriced_model_steps == 1
                     assert first.totals.total_cost == scoped.totals.total_cost > 0
-                    assert first.cursor is None
+                    # Multi-session PostgreSQL cursors anchor below any open writer's
+                    # reserved sequence; committed-ahead spend appears in totals only.
+                    assert first.cursor is not None
+                    assert first.through_sequence < scoped.through_sequence
+                    assert first.durable_totals is not None
+                    assert first.durable_totals.total_cost == Decimal(0)
+                    assert first.durable_totals.model_steps == 0
+                    assert tracker._cost_snapshots == {("review", "global"): first}
                     usage = await store.read_usage_accounting(query)
                     assert usage.summary.model_steps == 2
                     for scope, key in [
@@ -115,13 +121,15 @@ def test_postgres_cross_session_costs_include_visible_spend_and_late_lower_seque
                         assert check[0].check.limit_reached
                 await held.commit()
             refreshed = await tracker.cost_snapshot("review", "global", read)
-            assert tracker._cost_snapshots == {}
             assert refreshed.totals.model_steps == 3
             assert refreshed.totals.unpriced_model_steps == 1
             assert refreshed.totals.total_cost == first.totals.total_cost * 2
-            # The newly visible insertion is below the previous maximum; a
-            # sequence-only incremental baseline would permanently lose it.
-            assert refreshed.through_sequence == first.through_sequence
+            assert refreshed.durable_totals == refreshed.totals
+            # The visibility watermark advances past both the late lower-sequence
+            # commit and the earlier committed-ahead events.
+            assert refreshed.through_sequence == scoped.through_sequence
+            assert refreshed.through_sequence > first.through_sequence
+            assert tracker._cost_snapshots == {("review", "global"): refreshed}
         finally:
             await store.close()
 

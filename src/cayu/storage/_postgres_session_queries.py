@@ -694,6 +694,29 @@ async def read_usage_accounting(
         return reducer.snapshot().model_copy(update={"generation": generation})
 
 
+_POSTGRES_READONLY_SQLSTATES = frozenset({"25006", "42501"})
+
+
+def _is_postgres_readonly_error(exc: Exception) -> bool:
+    return getattr(exc, "sqlstate", None) in _POSTGRES_READONLY_SQLSTATES
+
+
+async def _persist_cost_checkpoint(conn: Any, pending: Any) -> None:
+    from cayu.storage._cost_checkpoint_schema import upsert_cost_checkpoint_sql
+
+    statement, params = upsert_cost_checkpoint_sql(pending, postgres=True)
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            await cur.execute(cast("LiteralString", statement), params)
+        await conn.commit()
+    except Exception as exc:
+        if _is_postgres_readonly_error(exc):
+            await conn.rollback()
+            return
+        raise
+
+
 @runtime_session_query
 async def read_cost_accounting(
     connect: PostgresConnection,
@@ -711,6 +734,7 @@ async def read_cost_accounting(
     without_reservation_for: str | None = None,
     reserved_for: str | None = None,
     reported_charges: bool = False,
+    persist_checkpoints: bool = True,
 ) -> CostAccountingSnapshot:
     from cayu.runtime._cost_accounting import (
         COST_ACCOUNTING_PAGE_SIZE,
@@ -718,14 +742,26 @@ async def read_cost_accounting(
         cost_pending_events,
         require_no_pending_for_reservation_filter,
     )
-    from cayu.runtime._cost_accounting_refresh import CostAccountingRead
+    from cayu.runtime._cost_accounting_refresh import (
+        CostAccountingRead,
+        build_pending_checkpoint_write,
+        cost_accounting_cursor,
+        cost_checkpoint_persist_window_key,
+        cost_checkpoint_scope_eligible,
+        parse_stored_cost_checkpoint_rows,
+        select_cost_checkpoint_baseline,
+    )
+    from cayu.sessions._access_rules import _query_bounds
     from cayu.storage._cost_accounting_sql import (
         changed_cost_groups_statement,
         cost_boundary_statement,
         cost_group_lookup_statement,
         cost_group_statement,
     )
+    from cayu.storage._cost_checkpoint_schema import load_cost_checkpoints_sql
 
+    if type(details) is not bool or type(by_session) is not bool:
+        raise TypeError("Cost accounting output flags must be bools.")
     if previous is not None and type(previous) is not CostAccountingSnapshot:
         raise TypeError("previous must be a CostAccountingSnapshot.")
     query = cost_accounting_query(query)
@@ -739,10 +775,28 @@ async def read_cost_accounting(
     require_no_pending_for_reservation_filter(
         without_reservation_for, additional_events, reserved_for
     )
-    if filters:
-        # A filtered read never refreshes another read's snapshot.
+    bounded = _query_bounds.get() is not None
+    no_cursor = bool(filters) or bounded or bool(query.labels)
+    if no_cursor:
+        # Filtered, access-bounded, or label-matched reads depend on predicates
+        # outside the cursor's scope or mutable session labels.
         previous = None
+    pricing_snapshot, normalized_currency, base_cursor = cost_accounting_cursor(
+        query, pricing, currency, reported_charges
+    )
+    single_session = _event_query_is_single_session(query)
+    eligible = cost_checkpoint_scope_eligible(
+        query, details=details, by_session=by_session, filtered=bool(filters)
+    )
+    persist_window_key = (
+        cost_checkpoint_persist_window_key(query) if eligible and persist_checkpoints else None
+    )
     async with connect() as conn:
+        visible_sequence: int | None = None
+        if not no_cursor and not single_session:
+            async with conn.cursor() as cur:
+                visible_sequence = await _read_visible_sequence(cur)
+            await conn.commit()
         async with conn.cursor() as cur:
             await cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             await cur.execute("SELECT generation FROM cayu_accounting_state WHERE singleton = 1")
@@ -792,19 +846,50 @@ async def read_cost_accounting(
             if boundary_row is None:
                 raise RuntimeError("Accounting event boundary is missing.")
             boundary = boundary_row[0] or 0
+        safe_through = min(boundary, visible_sequence) if visible_sequence is not None else None
+        selected_previous = previous
+        existing_target = None
+        repair = None
+        if eligible:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    cast("LiteralString", load_cost_checkpoints_sql(postgres=True)),
+                    (base_cursor.scope_digest, base_cursor.pricing_digest),
+                )
+                checkpoint_rows = await cur.fetchall()
+            loaded = parse_stored_cost_checkpoint_rows(
+                checkpoint_rows,
+                scope_digest=base_cursor.scope_digest,
+                pricing_digest=base_cursor.pricing_digest,
+                generation=generation,
+                currency=normalized_currency,
+                expected_session_id=query.causal_budget_id or "cost-query",
+                persist_window_key=persist_window_key,
+            )
+            selected_previous = select_cost_checkpoint_baseline(
+                query,
+                cursor=base_cursor.model_copy(update={"generation": generation}),
+                authority=cost_authority,
+                caller_previous=previous,
+                checkpoints=loaded.valid,
+            )
+            existing_target = loaded.existing_target
+            repair = loaded.repair
         reducer = CostAccountingRead(
             query,
-            pricing,
-            currency=currency,
+            pricing_snapshot,
+            currency=normalized_currency,
             reported_charges=reported_charges,
             details=details,
             max_detail_bytes=max_detail_bytes,
-            previous=previous if _event_query_is_single_session(query) else None,
+            previous=selected_previous,
             generation=generation,
             through_sequence=boundary,
+            durable_through_sequence=safe_through,
             authority=cost_authority,
             by_session=by_session,
             additional_events=tuple(unique_pending),
+            _pricing_is_snapshot=True,
         )
         source_plan = session_store_sql.build_accounting_event_query_sql(
             reducer.source_query,
@@ -827,18 +912,25 @@ async def read_cost_accounting(
                     await asyncio.to_thread(add_rows, rows)
 
         if reducer.incremental:
-            statement, params = changed_cost_groups_statement(reducer, dialect=SQL_DIALECT)
-            async with conn.cursor(name=f"changed_cost_{uuid4().hex}") as cur:
-                await cur.execute(cast("LiteralString", statement), params)
-                while groups := await cur.fetchmany(COST_ACCOUNTING_PAGE_SIZE):
-                    for group in groups:
-                        await add_group(
-                            (
-                                group[0],
-                                group[1] is not None,
-                                group[1] if group[1] is not None else group[2],
+            assert reducer.previous is not None
+            unchanged_window = (
+                query.since == reducer.old_query.since
+                and query.until == reducer.old_query.until
+                and reducer.previous.through_sequence >= boundary
+            )
+            if not unchanged_window:
+                statement, params = changed_cost_groups_statement(reducer, dialect=SQL_DIALECT)
+                async with conn.cursor(name=f"changed_cost_{uuid4().hex}") as cur:
+                    await cur.execute(cast("LiteralString", statement), params)
+                    while groups := await cur.fetchmany(COST_ACCOUNTING_PAGE_SIZE):
+                        for group in groups:
+                            await add_group(
+                                (
+                                    group[0],
+                                    group[1] is not None,
+                                    group[1] if group[1] is not None else group[2],
+                                )
                             )
-                        )
             for key in reducer.remaining_pending_keys:
                 await add_group(key)
         else:
@@ -853,12 +945,17 @@ async def read_cost_accounting(
                     # Each page of events is decoded and priced off the event loop.
                     await asyncio.to_thread(add_rows, rows)
         result = reducer.snapshot()
-        # Global sequence allocation is not commit order. A later commit can
-        # become visible below this snapshot's maximum sequence, so it is not
-        # a safe incremental baseline across independently written sessions.
-        # A filtered read's cursor would carry only the EventQuery's scope, so
-        # an ordinary read could adopt it as a baseline it never counted.
-        if filters or not _event_query_is_single_session(query):
+        await conn.commit()
+        if eligible and persist_checkpoints:
+            pending_write = build_pending_checkpoint_write(
+                result,
+                persist_window_key=persist_window_key,
+                existing_target=existing_target,
+                repair=repair,
+            )
+            if pending_write is not None:
+                await _persist_cost_checkpoint(conn, pending_write)
+        if no_cursor:
             result = result.model_copy(update={"cursor": None})
         return result
 

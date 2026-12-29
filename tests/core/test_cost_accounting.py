@@ -466,18 +466,14 @@ def test_cost_cursor_rejects_modified_totals_and_invalidates_after_deletion(
             if other is not store:
                 reopened = await other.read_cost_accounting(query, _pricing(), previous=initial)
                 assert reopened.totals == initial.totals
-                if backend == "postgres":
-                    assert reopened.cursor is None and initial.cursor is None
-                else:
-                    assert reopened.cursor.signature != initial.cursor.signature
+                assert reopened.cursor is not None and initial.cursor is not None
+                assert reopened.cursor.signature != initial.cursor.signature
             await other.delete_session(ids[1])
             refreshed = await store.read_cost_accounting(query, _pricing(), previous=initial)
             assert refreshed.totals.model_steps == 1
             assert refreshed.totals.total_cost == Decimal("0.00001125")
-            if backend == "postgres":
-                assert refreshed.cursor is None
-            else:
-                assert refreshed.cursor.generation > initial.cursor.generation
+            assert refreshed.cursor is not None and initial.cursor is not None
+            assert refreshed.cursor.generation > initial.cursor.generation
         finally:
             if other is not store and hasattr(other, "close"):
                 await other.close()

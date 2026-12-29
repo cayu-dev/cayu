@@ -867,7 +867,10 @@ class InMemorySessionStore(
         ownership_clock: Callable[[], datetime] | None = None,
         closure_receipt_limit: int = DEFAULT_MEMORY_CLOSURE_RECEIPT_LIMIT,
     ) -> None:
-        from cayu.runtime._cost_accounting_refresh import CostAccountingAuthority
+        from cayu.runtime._cost_accounting_refresh import (
+            CostAccountingAuthority,
+            CostCheckpointMemoryCache,
+        )
         from cayu.runtime._usage_accounting import SessionUsageCache
 
         if type(closure_receipt_limit) is not int or closure_receipt_limit < 1:
@@ -875,6 +878,7 @@ class InMemorySessionStore(
         self._closure_receipt_limit = closure_receipt_limit
 
         self._cost_accounting_authority = CostAccountingAuthority()
+        self._cost_checkpoints = CostCheckpointMemoryCache()
         self._session_usage_cache = SessionUsageCache()
         self._accounting_generation = 0
         if public_authority_alias_codec is not None and not isinstance(
@@ -1110,6 +1114,7 @@ class InMemorySessionStore(
                 accounting_generation=self._accounting_generation,
                 checkpoints=self._checkpoints,
                 cost_accounting_authority=self._cost_accounting_authority,
+                cost_checkpoints=self._cost_checkpoints,
                 cost_event_index=self._cost_event_index,
                 event_records=self._event_records,
                 event_records_by_id=self._event_records_by_id,
@@ -2816,6 +2821,7 @@ class InMemorySessionStore(
                 if key[0] != session_id
             }
             self._accounting_generation += 1
+            self._cost_checkpoints.invalidate(self._accounting_generation)
             self._cost_event_index.remove_session(session_id)
 
             self._workflow_step_event_records = {
