@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-from pathlib import Path
 from typing import Any, TextIO
 
 from cayu.cli._output import add_output_options, output_destination, terminal_safe
@@ -75,28 +74,14 @@ def run_watchers(args: argparse.Namespace) -> int:
         raise ValueError("--query needs --forget NAME.")
     if args.confirm is not None and args.query is None:
         raise ValueError("--confirm needs --query ID.")
-    _refuse_output_over_database(args)
     # Opened first: a path that can't be written changes nothing in the database.
-    with output_destination(args.output) as stream:
+    with output_destination(args.output, database=args.sqlite) as stream:
         try:
             return _run_watchers(args, stream)
         except (SchemaError, OSError, RuntimeError, ValueError):
             raise
         except Exception as exc:  # A database driver's own, for the caller to report.
             raise RuntimeError(str(exc) or type(exc).__name__) from exc
-
-
-def _refuse_output_over_database(args: argparse.Namespace) -> None:
-    from cayu.cli.storage import _paths_alias
-
-    if args.sqlite is None or args.output is None:
-        return
-    database = Path(args.sqlite).resolve()
-    if any(
-        _paths_alias(Path(args.output), Path(f"{database}{suffix}"))
-        for suffix in ("", "-wal", "-shm", "-journal")
-    ):
-        raise ValueError("--output must not be the database or one of its files.")
 
 
 def _run_watchers(args: argparse.Namespace, stream: TextIO) -> int:

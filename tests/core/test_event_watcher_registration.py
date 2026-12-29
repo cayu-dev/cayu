@@ -908,7 +908,7 @@ def test_a_command_that_cannot_write_its_report_changes_nothing(
         alias.symlink_to(database.path)
         for path in (str(database.path), f"{database.path}-wal", str(alias)):
             assert main([*forget, "--output", path]) == 1
-            assert "must not be the database" in "".join(capsys.readouterr())
+            assert "is a SQLite database or one of its files" in "".join(capsys.readouterr())
         assert main(command) == 0
         assert len(json.loads(capsys.readouterr().out)["watchers"]) == 1
 

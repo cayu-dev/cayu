@@ -134,7 +134,7 @@ def run_read_command(
             return 1
 
     try:
-        with output_destination(args.output):
+        with output_destination(args.output, database=getattr(args, "sqlite", None)):
             dsn: str | None = None
             try:
                 target = resolve_read_target(args)

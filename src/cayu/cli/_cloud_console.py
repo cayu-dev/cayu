@@ -45,7 +45,7 @@ from cayu.cli._cloud_writes import (
     send_write,
     write_key,
 )
-from cayu.cli._output import note_output_kind, terminal_safe
+from cayu.cli._output import note_output_kind, refuse_database_output, terminal_safe
 
 #: The detail of every Console route's 404 where Console is not available.
 CONSOLE_UNAVAILABLE = "Console is not available in this environment."
@@ -448,6 +448,12 @@ def _source(client: CloudApiClient, project: str, output: Path) -> dict[str, Any
     """Stream the latest revision's archive into ``output``, replaced only once it is whole."""
 
     target = output.expanduser().resolve()
+    try:
+        refuse_database_output(target)
+    except OSError as exc:
+        raise ConsoleError(
+            "output_unwritable", f"Could not write the source: {exc.strerror}."
+        ) from None
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, partial = tempfile.mkstemp(prefix=".cayu-console-source-", dir=target.parent)
     try:

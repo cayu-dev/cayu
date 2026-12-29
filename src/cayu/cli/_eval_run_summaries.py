@@ -18,7 +18,12 @@ import asyncio
 import json
 from typing import Any
 
-from cayu.cli._output import add_output_options, output_destination, print_table
+from cayu.cli._output import (
+    add_output_options,
+    output_destination,
+    print_table,
+    refuse_database_output,
+)
 
 COMMANDS = frozenset({"check", "rebuild-summaries"})
 
@@ -172,6 +177,12 @@ def run_run_summary_command(args: argparse.Namespace) -> int:
     rebuild = args.eval_runs_command == "rebuild-summaries"
     if rebuild and not 1 <= args.limit <= 100:
         raise SystemExit("--limit must be between 1 and 100.")
+    if args.output is not None:
+        try:
+            # Now, since the output is opened only after the summaries were rebuilt.
+            refuse_database_output(args.output, args.sqlite)
+        except OSError as exc:
+            raise SystemExit(f"error: could not write output: {exc}") from None
 
     async def run() -> dict[str, Any]:
         store = _open_store(args, write=rebuild and args.write)
@@ -184,7 +195,7 @@ def run_run_summary_command(args: argparse.Namespace) -> int:
         body = asyncio.run(run())
     except LookupError as exc:
         raise SystemExit(str(exc).strip("'\"")) from exc
-    with output_destination(args.output):
+    with output_destination(args.output, database=args.sqlite):
         if args.output_format == "json":
             print(json.dumps(body, indent=2, sort_keys=True))
         elif rebuild:

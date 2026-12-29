@@ -11,7 +11,7 @@ from typing import Any
 
 from cayu._validation import DurableValueError, copy_durable_metadata
 from cayu.cli._eval_memory_key import MEMORY_EVIDENCE_KEY_METADATA
-from cayu.cli._output import terminal_safe
+from cayu.cli._output import refuse_database_output, terminal_safe
 from cayu.evals._admission import LaunchSchedulingSummary
 
 
@@ -56,6 +56,7 @@ def prepare_output_files(*outputs: tuple[str, str | None]) -> None:
             continue
         path = Path(value)
         try:
+            refuse_database_output(path)
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise ValueError(f"{option} can't be written: {exc}. No trial started.") from exc
@@ -89,7 +90,7 @@ def write_results(
         complete = False
     if html_output is not None:
         try:
-            Path(html_output).write_text(render_html(), encoding="utf-8")
+            write(render_html(), html_output)
         except Exception as exc:
             _note(
                 f"--html-output could not be written ({type(exc).__name__}: {exc}); "

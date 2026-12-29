@@ -959,7 +959,7 @@ def _run_mutation(args: argparse.Namespace) -> int:
         if _output_aliases_input(args):
             print("error: output must not refer to an input file.", file=sys.stderr)
             return 1
-        with output_destination(args.output):
+        with output_destination(args.output, database=getattr(args, "sqlite", None)):
             try:
                 if args.knowledge_command == "confirm":
                     action, body = "confirm", _confirm_body(args)

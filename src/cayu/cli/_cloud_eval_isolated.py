@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiError
 from cayu.cli._cloud_compass import _invalid_here
-from cayu.cli._output import note, terminal_safe
+from cayu.cli._output import note, refuse_database_output, terminal_safe
 
 if TYPE_CHECKING:
     from cayu.cli._cloud_api import CloudApiClient
@@ -212,6 +212,7 @@ def run_isolated(
     result["receipt"] = receipt
     result["summary"] = receipt_summary(receipt)
     if arguments.output is not None:
+        refuse_database_output(arguments.output)
         Path(arguments.output).write_text(
             json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )

@@ -47,7 +47,7 @@ from cayu.cli._cloud_api import CloudApiError
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_releases import add_output_argument
 from cayu.cli._cloud_settings import _cell, _table
-from cayu.cli._output import note, terminal_safe
+from cayu.cli._output import note, refuse_database_output, terminal_safe
 
 if TYPE_CHECKING:
     from cayu.cli._cloud_api import CloudApiClient
@@ -718,14 +718,15 @@ def _run_isolated(
     monotonic: Callable[[], float],
 ) -> dict[str, Any]:
     corpus = suite = None
-    if arguments.corpus is not None:
-        if arguments.output is not None:
-            from cayu.cli.evals import _reject_output_path_aliases
+    if arguments.output is not None:
+        from cayu.cli.evals import _reject_output_path_aliases
 
-            _reject_output_path_aliases(
-                outputs=(("--output", str(arguments.output)),),
-                protected=(("the eval corpus", str(arguments.corpus)),),
-            )
+        corpus_file = None if arguments.corpus is None else str(arguments.corpus)
+        _reject_output_path_aliases(
+            outputs=(("--output", str(arguments.output)),),
+            protected=(("the eval corpus", corpus_file),),
+        )
+    if arguments.corpus is not None:
         corpus = _load_corpus(arguments.corpus)
         suite = _corpus_suite(corpus, arguments.suite)
     application_id = _application_id(client, arguments.application)
@@ -1234,6 +1235,7 @@ def _write_report(
     # Written as the Agent renders it: sorted keys, two-space indent, a final newline.
     text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     try:
+        refuse_database_output(path)
         path.write_text(text, encoding="utf-8", newline="\n")
     except OSError as exc:
         raise CloudEvalError(

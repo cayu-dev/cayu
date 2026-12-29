@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
+import os
 import re
+import stat
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -116,13 +119,135 @@ def forget_output_kind() -> None:
     _noted_output.clear()
 
 
+# What a SQLite database starts with, and the files SQLite keeps beside one: the write-ahead
+# log (either byte order), the rollback journal, and the shared-memory file, whose format
+# version 3007000 is in the machine's byte order: https://www.sqlite.org/fileformat.html
+# and https://www.sqlite.org/walformat.html
+_DATABASE_HEADERS = (
+    b"SQLite format 3\x00",
+    b"\x37\x7f\x06\x82",
+    b"\x37\x7f\x06\x83",
+    b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7",
+    (3007000).to_bytes(4, sys.byteorder) + bytes(4),
+)
+# What SQLite adds to a database's name for the files it keeps beside it.
+_DATABASE_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+class OutputIsDatabase(OSError):
+    """The file named for a command's output is a SQLite database, or one of its files."""
+
+    def __init__(self, path: str | Path) -> None:
+        super().__init__(
+            errno.EEXIST,
+            f"{path} is a SQLite database or one of its files, which writing would destroy; "
+            "choose another file",
+        )
+
+    def __str__(self) -> str:
+        return str(self.strerror)
+
+
+def refuse_database_output(path: str | Path, database: str | Path | None = None) -> None:
+    """Raise ``OutputIsDatabase`` when writing to ``path`` would destroy a SQLite database.
+
+    Call it before the file is opened for writing, which empties it. ``database`` is the one
+    the command uses, when it knows it: its files are recognized whatever they hold. The names
+    SQLite uses beside a database count also while no such file exists, since SQLite would
+    take what is written there for its own.
+
+    Only a file that isn't there counts as nothing to lose. Whatever else keeps this from
+    looking is raised as the ``OSError`` it is, so nothing is written that wasn't looked at.
+    """
+
+    target = Path(path)
+    found = _file_at(target)
+    if found is not None and not stat.S_ISREG(found.st_mode):
+        return  # A pipe, a terminal or another device holds nothing, and reading may wait.
+    names = {target, _written_file(target)}
+    if (
+        (found is not None and not _write_only(target) and _starts_like_database(target))
+        or any(
+            name.name.lower().endswith(suffix) and _is_database(Path(str(name)[: -len(suffix)]))
+            for name in names
+            for suffix in _DATABASE_SUFFIXES
+        )
+        or (database is not None and _is_file_of(names, found, Path(database)))
+    ):
+        raise OutputIsDatabase(path)
+
+
+def _file_at(path: Path, *, follow_links: bool = True) -> os.stat_result | None:
+    try:
+        return path.stat(follow_symlinks=follow_links)
+    except FileNotFoundError:
+        return None
+
+
+def _written_file(path: Path) -> Path:
+    """The file that writing to ``path`` writes, every link followed; it may not exist yet."""
+
+    passed = set()
+    try:
+        while path not in passed:
+            passed.add(path)
+            folder = Path(os.path.realpath(path.parent, strict=True))
+            path = folder / path.name
+            found = _file_at(path, follow_links=False)
+            if found is None or not stat.S_ISLNK(found.st_mode):
+                return path
+            passed.add(path)
+            path = folder / os.readlink(path)
+    except FileNotFoundError:
+        return path  # Its folder isn't there, so nothing is, and opening it fails.
+    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+
+
+def _write_only(path: Path) -> bool:
+    """Whether the file's permissions let this process write it and not read it."""
+
+    return os.access(path, os.W_OK) and not os.access(path, os.R_OK)
+
+
+def _is_database(path: Path) -> bool:
+    found = _file_at(path)
+    return found is not None and stat.S_ISREG(found.st_mode) and _starts_like_database(path)
+
+
+def _is_file_of(names: set[Path], found: os.stat_result | None, database: Path) -> bool:
+    # SQLite names the files beside a database after the file a link leads to.
+    database = _written_file(database)
+    for suffix in ("", *_DATABASE_SUFFIXES):
+        file = Path(f"{database}{suffix}")
+        if file in names:
+            return True
+        kept = _file_at(file)
+        if found is not None and kept is not None and os.path.samestat(found, kept):
+            return True
+    return False
+
+
+def _starts_like_database(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            start = stream.read(max(map(len, _DATABASE_HEADERS)))
+    except FileNotFoundError:
+        return False
+    return start.startswith(_DATABASE_HEADERS)
+
+
 @contextlib.contextmanager
-def output_destination(path: str | None) -> Iterator[TextIO]:
-    """Redirect stdout to an explicit destination while leaving stderr alone."""
+def output_destination(path: str | None, *, database: str | Path | None = None) -> Iterator[TextIO]:
+    """Redirect stdout to an explicit destination while leaving stderr alone.
+
+    A SQLite database, or one of its files, is refused before it is opened; ``database`` is
+    the one the command uses, as ``refuse_database_output`` takes it.
+    """
 
     if path is None:
         yield sys.stdout
         return
+    refuse_database_output(path, database)
     with (
         Path(path).open("w", encoding="utf-8") as stream,
         contextlib.redirect_stdout(stream),

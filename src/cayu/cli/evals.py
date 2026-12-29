@@ -12,7 +12,12 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from cayu.cli._output import add_output_options, terminal_safe
+from cayu.cli._output import (
+    OutputIsDatabase,
+    add_output_options,
+    refuse_database_output,
+    terminal_safe,
+)
 from cayu.cli._targets import TargetResolutionError, load_target
 from cayu.cli.project import project_context, resolve_eval_project
 
@@ -1296,6 +1301,7 @@ def _write_or_print(content: str, path: str | None) -> None:
             end="",
         )
         return
+    refuse_database_output(path)
     Path(path).write_text(content, encoding="utf-8")
 
 
@@ -1312,6 +1318,13 @@ def _reject_output_path_aliases(
         for protected_label, protected_path in protected:
             if protected_path is not None and _paths_alias(path, protected_path):
                 raise ValueError(f"{label} must not overwrite {protected_label}.")
+    for label, path in selected_outputs:
+        try:
+            refuse_database_output(path)
+        except OutputIsDatabase as exc:
+            raise ValueError(f"{label} must not overwrite a database: {exc}.") from None
+        except OSError as exc:
+            raise ValueError(f"{label} can't be written: {exc}.") from None
 
 
 def _paths_alias(first: str, second: str) -> bool:

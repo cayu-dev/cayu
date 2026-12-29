@@ -407,9 +407,7 @@ async def run_benchmark(args) -> int:
         inspection = await inspect_benchmark_campaign(directory)
         _write_or_print(inspection.model_dump_json(indent=2), args.output)
         if args.html_output is not None:
-            Path(args.html_output).write_text(
-                render_benchmark_campaign_html(inspection), encoding="utf-8"
-            )
+            _write_or_print(render_benchmark_campaign_html(inspection), args.html_output)
         return (
             0
             if args.admit_only or inspection.status == "passed"

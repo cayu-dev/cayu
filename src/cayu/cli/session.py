@@ -808,7 +808,7 @@ def run_session(args: argparse.Namespace) -> int:
             _render_session_error(conflict, getattr(args, "output_format", "table"), code=code)
             return 1
     try:
-        with output_destination(args.output):
+        with output_destination(args.output, database=getattr(args, "sqlite", None)):
             return _run_session(args)
     except OSError as exc:
         print(f"error: could not write output: {exc}", file=sys.stderr)

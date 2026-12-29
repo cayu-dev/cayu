@@ -29,7 +29,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from cayu._filesystem_lock import cooperative_path_lock
 from cayu._version import package_version
-from cayu.cli._output import add_output_options, terminal_safe
+from cayu.cli._output import add_output_options, refuse_database_output, terminal_safe
 from cayu.cli.store_targets import (
     SessionStoreBackend,
     SessionStoreTargetError,
@@ -293,6 +293,9 @@ def run_storage(args: argparse.Namespace) -> int:
             args.target_source = "project-application"
         else:
             _resolve_storage_target(args)
+        if args.output is not None:
+            # Now, since a migration writes its report only after it changed the database.
+            refuse_database_output(args.output, args.sqlite)
         if args.storage_command == "status":
             return _status(args)
         if args.storage_command == "migrate":
@@ -2480,6 +2483,7 @@ def _output_stream(path: str | None) -> Iterator[TextIO]:
     if path is None:
         yield sys.stdout
         return
+    refuse_database_output(path)
     handle = open(path, "w", encoding="utf-8")  # noqa: SIM115 — closed in finally below
     try:
         yield handle

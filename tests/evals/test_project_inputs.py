@@ -554,6 +554,9 @@ def test_injected_filesystem_failures_preserve_all_inputs(checkout, monkeypatch,
     active = False
     capsys.readouterr()
     calls = trace.copy()
+    # The look for a database follows the link once more, before a cleared destination is
+    # opened. Every destination below is an input, which is refused before that.
+    assert calls.pop() == ("readlink", str(link))
     assert {
         "stat",
         "lstat",

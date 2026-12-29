@@ -21,6 +21,7 @@ from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi
 from cayu.cli._cloud_evals import MAX_LIST_LIMIT, CloudEvalError, _eval_revision, _list_limit, _text
 from cayu.cli._eval_curation import _page, _query
+from cayu.cli._output import refuse_database_output
 
 
 def add_corpus_parser(
@@ -150,6 +151,7 @@ def _download(api: CayuApi, args: argparse.Namespace) -> dict[str, Any]:
     if corpus is None or corpus.revision != args.revision:
         raise CloudEvalError("api_response_invalid", "The server's eval corpus is invalid.")
     try:
+        refuse_database_output(args.json_output)
         # The canonical text as it is, with no platform newline translation.
         args.json_output.write_text(eval_corpus_to_json(corpus), encoding="utf-8", newline="\n")
     except OSError as exc:

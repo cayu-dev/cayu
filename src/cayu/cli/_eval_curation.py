@@ -63,7 +63,7 @@ from cayu.cli._cloud_evals import (
     render_run_detail,
     render_runs,
 )
-from cayu.cli._output import output_destination
+from cayu.cli._output import output_destination, refuse_database_output
 
 COMMANDS = frozenset(
     {
@@ -425,6 +425,11 @@ def _output_collision(args: argparse.Namespace) -> str | None:
     if not written:
         # Nothing is written, so nothing is read here either.
         return None
+    for option, path in written:
+        try:
+            refuse_database_output(path)
+        except OSError as exc:
+            return f"{option} can't be written: {exc}."
     read = [*_named_files(args, _READ_FILES), *_cloud_files(args)]
     for index, (option, path) in enumerate(written):
         for other, other_path in [*written[index + 1 :], *read]:
@@ -730,6 +735,7 @@ def _download_report(
 
 def _write_text(path: Path, text: str, *, commands: Mapping[str, str]) -> None:
     try:
+        refuse_database_output(path)
         path.write_text(text, encoding="utf-8", newline="\n")
     except OSError as exc:
         raise CloudEvalError(
