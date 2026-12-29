@@ -366,7 +366,26 @@ def test_a_series_without_retries_or_misses_keeps_its_stored_shape() -> None:
     stored = json.loads(state.model_dump_json())
     assert set(stored) == {"series", "paused", "revision", "next_task_id", "updated_at"}
     assert "retry_policy" not in stored["series"]
+    assert "skipped_times" not in stored["series"]["recurrence"]
     assert TaskSeriesState.model_validate_json(state.model_dump_json()) == state
+
+    cron_series = TaskSeries(
+        series_id="s8-cron",
+        recurrence=TaskRecurrence(cron="30 2 * * *", timezone="America/New_York", start_at=start),
+        task=TaskCreate(type="digest-s8-cron"),
+    )
+    cron_state = TaskSeriesState(series=cron_series, revision=1, updated_at=start)
+    cron_stored = json.loads(cron_state.model_dump_json())
+    assert "skipped_times" not in cron_stored["series"]["recurrence"]
+    assert TaskSeriesState.model_validate_json(cron_state.model_dump_json()) == cron_state
+
+    shifted_series = cron_series.model_copy(
+        update={"recurrence": cron_series.recurrence.model_copy(update={"skipped_times": "shift"})}
+    )
+    shifted_state = TaskSeriesState(series=shifted_series, revision=1, updated_at=start)
+    shifted_stored = json.loads(shifted_state.model_dump_json())
+    assert shifted_stored["series"]["recurrence"]["skipped_times"] == "shift"
+    assert TaskSeriesState.model_validate_json(shifted_state.model_dump_json()) == shifted_state
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -618,6 +637,83 @@ def test_cancelled_task_preserves_started_at(
         assert cancelled_running.completed_at is not None
 
         await app.aclose()
+        await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_skipped_times_shift_queues_spring_dst_occurrence_across_stores(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    import json
+
+    async def scenario() -> None:
+        sat_run = datetime(2026, 3, 7, 7, 30, tzinfo=UTC)  # Sat 2026-03-07 02:30 EST
+        sun_shifted = datetime(2026, 3, 8, 7, 30, tzinfo=UTC)  # Sun 2026-03-08 03:30 EDT
+        mon_run = datetime(2026, 3, 9, 6, 30, tzinfo=UTC)  # Mon 2026-03-09 02:30 EDT
+        clock = {"now": sat_run}
+        store = _store(backend, tmp_path, request)
+        if backend == "postgres":
+
+            async def database_now(_cur: object) -> datetime:
+                return clock["now"]
+
+            store._database_now = database_now  # type: ignore[attr-defined]
+        else:
+            store._clock = store._ownership_clock = lambda: clock["now"]  # type: ignore[attr-defined]
+
+        shifted_id = f"dst-shift-{backend}"
+        shifted = TaskSeries(
+            series_id=shifted_id,
+            recurrence=TaskRecurrence(
+                cron="30 2 * * *",
+                timezone="America/New_York",
+                start_at=sat_run,
+                skipped_times="shift",
+            ),
+            task=TaskCreate(type=f"type-{shifted_id}"),
+        )
+        saved_shift = await store.save_task_series(shifted)
+        assert saved_shift.next_task_id == occurrence_task_id(shifted_id, sat_run)
+
+        await _finish(store, f"type-{shifted_id}")
+        after_sat = await store.load_task_series(shifted_id)
+        assert after_sat is not None
+        assert after_sat.series.recurrence.skipped_times == "shift"
+        assert after_sat.missed_occurrences == 0
+        assert after_sat.next_task_id == occurrence_task_id(shifted_id, sun_shifted)
+        queued = await store.load_task(after_sat.next_task_id)
+        assert queued is not None and queued.available_at == sun_shifted
+
+        # Without skipped_times, the series stores no skipped_times key and skips to Monday.
+        default_id = f"dst-drop-{backend}"
+        default_series = TaskSeries(
+            series_id=default_id,
+            recurrence=TaskRecurrence(
+                cron="30 2 * * *",
+                timezone="America/New_York",
+                start_at=sat_run,
+            ),
+            task=TaskCreate(type=f"type-{default_id}"),
+        )
+        saved_drop = await store.save_task_series(default_series)
+        stored_json = json.loads(saved_drop.model_dump_json())
+        assert "skipped_times" not in stored_json["series"]["recurrence"]
+        if backend == "sqlite":
+            row = store._connection.execute(  # type: ignore[attr-defined]
+                "SELECT state_json FROM cayu_task_series WHERE series_id = ?", (default_id,)
+            ).fetchone()
+            assert (
+                row is not None
+                and "skipped_times" not in json.loads(row[0])["series"]["recurrence"]
+            )
+        await _finish(store, f"type-{default_id}")
+        after_sat_drop = await store.load_task_series(default_id)
+        assert after_sat_drop is not None
+        assert after_sat_drop.series.recurrence.skipped_times == "drop"
+        assert after_sat_drop.next_task_id == occurrence_task_id(default_id, mon_run)
+
         await _close(store)
 
     asyncio.run(scenario())

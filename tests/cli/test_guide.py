@@ -1549,6 +1549,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     recurring_section = " ".join(capsys.readouterr().out.split())
     assert "withdraw_due=True" in recurring_section
     assert "cayu task series skip ID" in recurring_section
+    assert "skipped_times" in recurring_section
     assert "occurrence_stands_for" in recurring_section
     assert "also moves the occurrence already queued" not in recurring_section
 

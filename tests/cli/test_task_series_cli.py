@@ -153,3 +153,53 @@ def test_series_output_masks_credentials_in_the_template(
         assert secret not in out and "[REDACTED]" in out
         assert main(["task", "series", *command, *db]) == 0
         assert secret not in capsys.readouterr().out
+
+
+def test_series_show_prints_skipped_times_only_when_shift(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "skipped.db"
+
+    async def seed() -> None:
+        store = SQLiteTaskStore(path)
+        try:
+            await store.save_task_series(
+                TaskSeries(
+                    series_id="nightly-shift",
+                    recurrence=TaskRecurrence(
+                        cron="30 2 * * *",
+                        timezone="America/New_York",
+                        start_at=START,
+                        skipped_times="shift",
+                    ),
+                    task=TaskCreate(type="nightly"),
+                )
+            )
+            await store.save_task_series(
+                TaskSeries(
+                    series_id="nightly-drop",
+                    recurrence=TaskRecurrence(
+                        cron="30 2 * * *",
+                        timezone="America/New_York",
+                        start_at=START,
+                    ),
+                    task=TaskCreate(type="nightly"),
+                )
+            )
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+    db = ("--sqlite", str(path))
+
+    assert main(["task", "series", "show", "nightly-shift", *db]) == 0
+    shift_table = capsys.readouterr().out
+    assert "skipped_times" in shift_table and "shift" in shift_table
+    shift_json = _json(capsys, "series", "show", "nightly-shift", *db)["series"]
+    assert shift_json["series"]["recurrence"]["skipped_times"] == "shift"
+
+    assert main(["task", "series", "show", "nightly-drop", *db]) == 0
+    drop_table = capsys.readouterr().out
+    assert "skipped_times" not in drop_table
+    drop_json = _json(capsys, "series", "show", "nightly-drop", *db)["series"]
+    assert "skipped_times" not in drop_json["series"]["recurrence"]

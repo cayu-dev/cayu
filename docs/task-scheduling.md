@@ -339,9 +339,14 @@ settings, and Cayu keeps its occurrences:
   was admitted on time. A paused or skipped one settles as a cancelled attempt with
   the same error. The policy can't set `max_elapsed_seconds`, because an
   occurrence is queued before it is due.
-- A local time that a daylight-saving change skips doesn't occur that day, and one
-  it repeats occurs once. `next_occurrence` and `last_occurrence` compute times
-  without a store.
+- `skipped_times` on `TaskRecurrence` controls a local time that a spring clock
+  change skips: `"drop"` (the default) omits it that day, and `"shift"` moves it
+  forward by the size of the gap (so 02:30 runs at 03:30 on a one-hour jump,
+  deduplicated when the moved time is also matched by the rule, and omitted if it
+  would land on the next local date). `skipped_times="shift"` is refused with
+  `every_seconds`, and `cayu task series show ID` prints it when set. A local time
+  that an autumn clock change repeats occurs once, at its first passing.
+  `next_occurrence` and `last_occurrence` compute times without a store.
 - Every occurrence's metadata has `cayu_series_id` set to its series id (replacing
   any value the template gives it), so `cayu task list --metadata cayu_series_id=ID`
   lists one series' occurrences, also from a Cloud Agent (`--application`);

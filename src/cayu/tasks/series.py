@@ -22,7 +22,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
@@ -126,7 +126,25 @@ class _Cron:
             return in_month or in_week
         return in_month and in_week
 
-    def times(self, day: date, zone: ZoneInfo, *, reverse: bool) -> Iterator[datetime]:
+    def times(
+        self,
+        day: date,
+        zone: ZoneInfo,
+        *,
+        reverse: bool,
+        skipped_times: Literal["drop", "shift"] = "drop",
+    ) -> Iterator[datetime]:
+        if skipped_times == "shift":
+            moments: set[datetime] = set()
+            for hour in self.hours:
+                for minute in self.minutes:
+                    local = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+                    moment = local.astimezone(UTC)
+                    # A shifted time that would land on the next local date stays omitted.
+                    if moment.astimezone(zone).date() == day:
+                        moments.add(moment)
+            yield from sorted(moments, reverse=reverse)
+            return
         hours = reversed(self.hours) if reverse else self.hours
         for hour in hours:
             for minute in reversed(self.minutes) if reverse else self.minutes:
@@ -143,10 +161,14 @@ class TaskRecurrence(BaseModel):
     ``cron`` takes the five standard fields (minute, hour, day of month, month, day of
     week) with ``*``, lists, ranges, steps and three-letter names, such as
     ``"0 9 * * MON"`` (Mondays at 9:00) or ``"0 6 1 * *"`` (the 1st of each month at
-    6:00). Times are read in ``timezone``; a local time that a daylight-saving change
-    skips doesn't occur that day, and one it repeats occurs once. ``every_seconds``
-    recurs at ``start_at`` and every interval after it. No occurrence is before
-    ``start_at``.
+    6:00). Times are read in ``timezone``. ``skipped_times`` says what happens to a
+    local time that a spring clock change skips: ``"drop"`` (the default) omits it that
+    day, and ``"shift"`` moves it forward by the size of the gap (so 02:30 runs at
+    03:30 on a one-hour jump, deduplicated against times the rule already matches, and
+    omitted if moving it would land on the next local date). A local time that an
+    autumn clock change repeats occurs once, at its first passing. ``every_seconds``
+    recurs at ``start_at`` and every interval after it, and refuses
+    ``skipped_times="shift"``. No occurrence is before ``start_at``.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -155,6 +177,10 @@ class TaskRecurrence(BaseModel):
     every_seconds: StrictInt | None = Field(default=None, ge=60)
     timezone: str = "UTC"
     start_at: datetime
+    # Left out of stored JSON when at its default, so existing series keep their shape.
+    skipped_times: Literal["drop", "shift"] = Field(
+        default="drop", exclude_if=lambda value: value == "drop"
+    )
 
     @field_validator("start_at")
     @classmethod
@@ -174,6 +200,8 @@ class TaskRecurrence(BaseModel):
     def validate_one_rule(self) -> TaskRecurrence:
         if (self.cron is None) == (self.every_seconds is None):
             raise ValueError("Set exactly one of cron and every_seconds.")
+        if self.every_seconds is not None and self.skipped_times != "drop":
+            raise ValueError("skipped_times applies only to cron recurrences.")
         if self.cron is not None:
             _Cron(self.cron)
         return self
@@ -216,7 +244,9 @@ def _cron_search(
     step = timedelta(days=-1 if reverse else 1)
     for _ in range(_CRON_SEARCH_DAYS):
         if cron.matches_date(day):
-            for moment in cron.times(day, zone, reverse=reverse):
+            for moment in cron.times(
+                day, zone, reverse=reverse, skipped_times=recurrence.skipped_times
+            ):
                 if (inclusive and moment == edge) or (moment < edge if reverse else moment > edge):
                     return moment
         day += step
@@ -499,7 +529,11 @@ def _cron_count(recurrence: TaskRecurrence, first: datetime, end: datetime) -> i
                 count += per_day
             else:
                 count += sum(
-                    1 for moment in cron.times(day, zone, reverse=False) if first <= moment < end
+                    1
+                    for moment in cron.times(
+                        day, zone, reverse=False, skipped_times=recurrence.skipped_times
+                    )
+                    if first <= moment < end
                 )
         day += timedelta(days=1)
     return count

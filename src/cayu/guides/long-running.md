@@ -738,6 +738,16 @@ async def report_job_id(task_store, task):
     return f"{series_id}-{scheduled_at:%Y%m%dT%H%M%SZ}"
 ```
 
+In a time zone with daylight saving, a local time that a spring clock change skips
+is omitted that day by default (`skipped_times="drop"`), which keeps rules such as
+every half hour from gaining extra runs. For a daily, weekly or monthly schedule
+that should still run that day, pass `skipped_times="shift"` to `TaskRecurrence`:
+the skipped time moves forward by the size of the gap (so 02:30 runs at 03:30 on a
+one-hour jump, once even if the rule already matches 03:30, and stays omitted if
+moving it would cross into the next local date). In autumn, a repeated local time
+runs once, at its first passing, so a rule that runs several times an hour (such
+as `*/30 * * * *`) leaves a longer gap across the repeated hour.
+
 The task store records each run's status and result and the next one queued. Do
 not keep a "last ran at" or run-history table of your own. Deep guide:
 `cayu guide docs/task-scheduling#recurring-series`.

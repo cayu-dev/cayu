@@ -81,6 +81,8 @@ def test_interval_occurrences_count_from_start() -> None:
         {"cron": "61 * * * *"},
         {"cron": "0 9 * * MON", "timezone": "Mars/Base"},
         {"every_seconds": 1},
+        {"every_seconds": 3600, "skipped_times": "shift"},
+        {"cron": "30 2 * * *", "skipped_times": "nearest"},
     ],
 )
 def test_invalid_recurrences_are_refused(fields: dict) -> None:
@@ -664,6 +666,228 @@ def test_a_waiting_retry_does_not_stand_for_a_resumed_series() -> None:
         assert resumed is not None
         assert resumed.id == occurrence_task_id("report", start + timedelta(hours=1))
         await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_skipped_times_shift_runs_spring_skipped_times_in_order() -> None:
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    # Default ("drop") omits 2026-03-08 for both daily and Sunday 02:30 in New York.
+    daily_drop = TaskRecurrence(
+        cron="30 2 * * *", timezone="America/New_York", start_at=_utc(2026, 3, 7, 5)
+    )
+    assert daily_drop.skipped_times == "drop"
+    assert next_occurrence(daily_drop, _utc(2026, 3, 7, 7, 30)) == _utc(2026, 3, 9, 6, 30)
+    sunday_drop = TaskRecurrence(
+        cron="30 2 * * SUN", timezone="America/New_York", start_at=_utc(2026, 3, 1, 5)
+    )
+    assert next_occurrence(sunday_drop, _utc(2026, 3, 1, 7, 30)) == _utc(2026, 3, 15, 6, 30)
+
+    # With "shift", both have exactly one occurrence on 8 March 2026 at 03:30 EDT (07:30Z).
+    daily_shift = TaskRecurrence(
+        cron="30 2 * * *",
+        timezone="America/New_York",
+        start_at=_utc(2026, 3, 7, 5),
+        skipped_times="shift",
+    )
+    daily_seq = [
+        _utc(2026, 3, 7, 7, 30),  # Sat 02:30 EST
+        _utc(2026, 3, 8, 7, 30),  # Sun 03:30 EDT (shifted +1h)
+        _utc(2026, 3, 9, 6, 30),  # Mon 02:30 EDT
+    ]
+    assert daily_seq[1].astimezone(ny).strftime("%Y-%m-%d %H:%M %Z") == "2026-03-08 03:30 EDT"
+    at = _utc(2026, 3, 7, 5) - timedelta(seconds=1)
+    found: list[datetime] = []
+    for _ in range(3):
+        nxt = next_occurrence(daily_shift, at)
+        assert nxt is not None
+        found.append(nxt)
+        at = nxt
+    assert found == daily_seq
+    # Going forward and backward agrees at every step.
+    for index, moment in enumerate(daily_seq):
+        assert last_occurrence(daily_shift, moment) == moment
+        expected_prev = None if index == 0 else daily_seq[index - 1]
+        assert last_occurrence(daily_shift, moment - timedelta(seconds=1)) == expected_prev
+
+    sunday_shift = TaskRecurrence(
+        cron="30 2 * * SUN",
+        timezone="America/New_York",
+        start_at=_utc(2026, 3, 1, 5),
+        skipped_times="shift",
+    )
+    sunday_seq = [
+        _utc(2026, 3, 1, 7, 30),
+        _utc(2026, 3, 8, 7, 30),
+        _utc(2026, 3, 15, 6, 30),
+    ]
+    at = _utc(2026, 3, 1, 5) - timedelta(seconds=1)
+    sunday_found = []
+    for _ in range(3):
+        nxt = next_occurrence(sunday_shift, at)
+        assert nxt is not None
+        sunday_found.append(nxt)
+        at = nxt
+    assert sunday_found == sunday_seq
+    assert last_occurrence(sunday_shift, _utc(2026, 3, 15, 6, 29)) == _utc(2026, 3, 8, 7, 30)
+
+    # Deduplication: 30 2,3 * * * has one occurrence at 03:30 EDT on 8 March 2026, not two.
+    dedup = TaskRecurrence(
+        cron="30 2,3 * * *",
+        timezone="America/New_York",
+        start_at=_utc(2026, 3, 8, 5),
+        skipped_times="shift",
+    )
+    first_on_dst = next_occurrence(dedup, _utc(2026, 3, 8, 5))
+    assert first_on_dst == _utc(2026, 3, 8, 7, 30)
+    assert next_occurrence(dedup, first_on_dst) == _utc(2026, 3, 9, 6, 30)
+    assert last_occurrence(dedup, _utc(2026, 3, 9, 6, 29)) == _utc(2026, 3, 8, 7, 30)
+    assert last_occurrence(dedup, _utc(2026, 3, 8, 7, 29)) is None
+
+    # Ordering and deduplication: 0,30 2,3 * * * yields 03:00 EDT then 03:30 EDT.
+    ordered = TaskRecurrence(
+        cron="0,30 2,3 * * *",
+        timezone="America/New_York",
+        start_at=_utc(2026, 3, 8, 5),
+        skipped_times="shift",
+    )
+    first_t = next_occurrence(ordered, _utc(2026, 3, 8, 5))
+    assert first_t == _utc(2026, 3, 8, 7, 0)
+    second_t = next_occurrence(ordered, first_t)
+    assert second_t == _utc(2026, 3, 8, 7, 30)
+    assert next_occurrence(ordered, second_t) == _utc(2026, 3, 9, 6, 0)
+    assert last_occurrence(ordered, _utc(2026, 3, 9, 5, 59)) == second_t
+    assert last_occurrence(ordered, second_t - timedelta(seconds=1)) == first_t
+
+    # 30-minute DST jump where a shifted minute (02:20 -> 02:50) lands after an unshifted one (02:30).
+    half_hour = TaskRecurrence(
+        cron="20,30 2 * * *",
+        timezone="Australia/Lord_Howe",
+        start_at=_utc(2026, 10, 3, 14),
+        skipped_times="shift",
+    )
+    lh_first = next_occurrence(half_hour, _utc(2026, 10, 3, 14))
+    assert lh_first == _utc(2026, 10, 3, 15, 30)  # 2026-10-04 02:30 +11
+    lh_second = next_occurrence(half_hour, lh_first)
+    assert lh_second == _utc(2026, 10, 3, 15, 50)  # 2026-10-04 02:50 +11 (shifted from 02:20)
+    assert last_occurrence(half_hour, lh_second - timedelta(seconds=1)) == lh_first
+
+    # Missed occurrence count agrees with walking next_occurrence over spring-forward night.
+    for rule, expected_count in (
+        (daily_shift, 2),
+        (daily_drop, 1),
+        (
+            TaskRecurrence(
+                cron="30 2,3 * * *",
+                timezone="America/New_York",
+                start_at=_utc(2026, 3, 5, 5),
+                skipped_times="shift",
+            ),
+            None,
+        ),
+    ):
+        series = TaskSeries(series_id="dst-miss", recurrence=rule, task=TaskCreate(type="tick"))
+        after = _utc(2026, 3, 7, 7, 30)
+        now = _utc(2026, 3, 9, 12, 0)
+        planned_at, missed = series_planned(series, after=after, now=now)
+        walked, cursor = 0, next_occurrence(rule, after)
+        while cursor is not None and planned_at is not None and cursor < planned_at:
+            walked += 1
+            cursor = next_occurrence(rule, cursor)
+        assert missed is not None and missed["count"] == walked
+        if expected_count is not None:
+            assert walked == expected_count
+        assert planned_at is not None
+        assert (
+            missed["last_at"]
+            == last_occurrence(rule, planned_at - timedelta(microseconds=1)).isoformat()
+        )
+
+    # A moved time that would land on the next local calendar date stays omitted
+    # (Pacific/Apia skipped the entire calendar date 2011-12-30).
+    apia = TaskRecurrence(
+        cron="30 2 * * *",
+        timezone="Pacific/Apia",
+        start_at=_utc(2011, 12, 29, 0),
+        skipped_times="shift",
+    )
+    dec29 = next_occurrence(apia, _utc(2011, 12, 29, 0))
+    assert (
+        dec29 is not None
+        and dec29.astimezone(ZoneInfo("Pacific/Apia")).date().isoformat() == "2011-12-29"
+    )
+    dec31 = next_occurrence(apia, dec29)
+    assert (
+        dec31 is not None
+        and dec31.astimezone(ZoneInfo("Pacific/Apia")).date().isoformat() == "2011-12-31"
+    )
+    assert last_occurrence(apia, dec31 - timedelta(seconds=1)) == dec29
+
+    # Autumn repeated hour stays once at its first passing under both modes.
+    for cron_expr in ("30 1 * * *", "*/30 * * * *"):
+        drop_rule = TaskRecurrence(
+            cron=cron_expr,
+            timezone="America/New_York",
+            start_at=_utc(2026, 11, 1, 4, 30),
+            skipped_times="drop",
+        )
+        shift_rule = TaskRecurrence(
+            cron=cron_expr,
+            timezone="America/New_York",
+            start_at=_utc(2026, 11, 1, 4, 30),
+            skipped_times="shift",
+        )
+        drop_at = shift_at = _utc(2026, 11, 1, 4, 30)
+        for _ in range(4):
+            drop_at = next_occurrence(drop_rule, drop_at)
+            shift_at = next_occurrence(shift_rule, shift_at)
+            assert drop_at is not None and drop_at == shift_at
+
+
+def test_changing_skipped_times_counts_as_a_timetable_change_for_reconcile() -> None:
+    from cayu.tasks import reconcile_task_series
+
+    async def scenario() -> None:
+        sat_after = _utc(2026, 3, 7, 8, 0)  # Saturday 03:00 EST, after Sat 02:30 run.
+        clock = _Clock(sat_after)
+        store = InMemoryTaskStore(clock=clock, ownership_clock=clock)
+        drop_series = TaskSeries(
+            series_id="app.nightly",
+            recurrence=TaskRecurrence(
+                cron="30 2 * * *",
+                timezone="America/New_York",
+                start_at=_utc(2026, 3, 1, 5),
+            ),
+            task=TaskCreate(type="nightly"),
+        )
+        shift_series = TaskSeries(
+            series_id="app.nightly",
+            recurrence=TaskRecurrence(
+                cron="30 2 * * *",
+                timezone="America/New_York",
+                start_at=_utc(2026, 3, 1, 5),
+                skipped_times="shift",
+            ),
+            task=TaskCreate(type="nightly"),
+        )
+        initial = await reconcile_task_series(store, [drop_series], prefix="app.")
+        monday_id = occurrence_task_id("app.nightly", _utc(2026, 3, 9, 6, 30))
+        assert initial.series[0].next_task_id == monday_id
+
+        # Switching to "shift" moves the queued occurrence to Sunday 03:30 EDT (07:30Z).
+        switched = await reconcile_task_series(store, [shift_series], prefix="app.")
+        sunday_id = occurrence_task_id("app.nightly", _utc(2026, 3, 8, 7, 30))
+        assert switched.series[0].next_task_id == sunday_id
+        assert switched.series[0].revision == 2
+        assert switched.withdrawn == (monday_id,)
+
+        # Switching back to "drop" withdraws Sunday's occurrence and returns to Monday.
+        reverted = await reconcile_task_series(store, [drop_series], prefix="app.")
+        assert reverted.series[0].next_task_id == f"{monday_id}-2"
+        assert reverted.series[0].revision == 3
+        assert reverted.withdrawn == (sunday_id,)
 
     asyncio.run(scenario())
 

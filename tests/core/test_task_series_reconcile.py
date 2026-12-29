@@ -961,3 +961,48 @@ def test_withdrawing_due_races_with_a_worker_claiming(open_store) -> None:
                 await peer.close()
 
     _run(open_store, scenario)
+
+
+def test_changing_skipped_times_requeues_and_withdraws_due_on_dst_change(open_store) -> None:
+    async def scenario(store: TaskStore, clock: _Clock) -> None:
+        sat_after = datetime(2026, 3, 7, 8, 0, tzinfo=UTC)  # Sat 03:00 EST
+        sun_shifted = datetime(2026, 3, 8, 7, 30, tzinfo=UTC)  # Sun 03:30 EDT
+        mon_run = datetime(2026, 3, 9, 6, 30, tzinfo=UTC)  # Mon 02:30 EDT
+        clock.now = sat_after
+
+        drop_series = TaskSeries(
+            series_id="dst.nightly",
+            recurrence=TaskRecurrence(
+                cron="30 2 * * *",
+                timezone="America/New_York",
+                start_at=datetime(2026, 3, 1, 5, tzinfo=UTC),
+            ),
+            task=TaskCreate(type=KIND, input={"series": "dst.nightly"}),
+        )
+        shift_series = drop_series.model_copy(
+            update={
+                "recurrence": drop_series.recurrence.model_copy(update={"skipped_times": "shift"})
+            }
+        )
+
+        saved = await store.save_task_series(drop_series)
+        mon_id = occurrence_task_id("dst.nightly", mon_run)
+        sun_id = occurrence_task_id("dst.nightly", sun_shifted)
+        assert saved.next_task_id == mon_id
+
+        # save_task_series(requeue=True) moves Monday to Sunday's shifted occurrence.
+        moved = await store.save_task_series(shift_series, requeue=True)
+        assert moved.next_task_id == sun_id
+        assert moved.revision == 2
+
+        # Once Sunday 03:30 EDT is due, switching back to "drop" with withdraw_due=True
+        # withdraws Sunday (not on the "drop" timetable) and queues Monday.
+        clock.now = datetime(2026, 3, 8, 8, 0, tzinfo=UTC)
+        reverted = await reconcile_task_series(
+            store, [drop_series], prefix="dst.", withdraw_due=True
+        )
+        assert reverted.withdrawn == (sun_id,)
+        assert reverted.series[0].next_task_id == f"{mon_id}-2"
+        assert reverted.series[0].revision == 3
+
+    _run(open_store, scenario)

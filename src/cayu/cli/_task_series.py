@@ -401,7 +401,7 @@ def _open_api(target: ReadTarget) -> tuple[Any, dict[str, Any]]:
 
 def series_row(state: TaskSeriesState) -> dict[str, Any]:
     recurrence = state.series.recurrence
-    return {
+    row: dict[str, Any] = {
         "series_id": state.series.series_id,
         "paused": state.paused,
         "type": state.series.task.type,
@@ -411,17 +411,26 @@ def series_row(state: TaskSeriesState) -> dict[str, Any]:
             else f"every {recurrence.every_seconds}s"
         ),
         "timezone": recurrence.timezone,
-        "next_task_id": state.next_task_id,
-        "retry_attempts": (
-            None if state.series.retry_policy is None else state.series.retry_policy.max_attempts
-        ),
-        "missed_occurrences": state.missed_occurrences,
-        "last_missed_at": None
-        if state.last_missed_at is None
-        else state.last_missed_at.isoformat(),
-        "revision": state.revision,
-        "updated_at": state.updated_at.isoformat(),
     }
+    if recurrence.skipped_times == "shift":
+        row["skipped_times"] = recurrence.skipped_times
+    row.update(
+        {
+            "next_task_id": state.next_task_id,
+            "retry_attempts": (
+                None
+                if state.series.retry_policy is None
+                else state.series.retry_policy.max_attempts
+            ),
+            "missed_occurrences": state.missed_occurrences,
+            "last_missed_at": None
+            if state.last_missed_at is None
+            else state.last_missed_at.isoformat(),
+            "revision": state.revision,
+            "updated_at": state.updated_at.isoformat(),
+        }
+    )
+    return row
 
 
 _COLUMNS = ("series_id", "paused", "type", "rule", "timezone", "next_task_id", "updated_at")
