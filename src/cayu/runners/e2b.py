@@ -831,6 +831,7 @@ class E2BRunner(Runner):
         lifecycle: Any | None = None,
         volume_mounts: Any | None = None,
         handoff_timeout_s: float = DEFAULT_E2B_HANDOFF_TIMEOUT_SECONDS,
+        _probe_timeout_s: float | None = None,
         cleanup_timeout_s: float = DEFAULT_E2B_HANDOFF_CLEANUP_TIMEOUT_SECONDS,
         max_protected_file_bytes: int = DEFAULT_E2B_PROTECTED_FILE_MAX_BYTES,
         bootstrap: Callable[[E2BGuestProvisioner], Awaitable[None]] | None = None,
@@ -856,6 +857,14 @@ class E2BRunner(Runner):
 
         resolved_guest = _validate_hardened_guest_user(guest_user)
         handoff_timeout = _validate_handoff_timeout(handoff_timeout_s, "handoff_timeout_s")
+        probe_timeout = (
+            handoff_timeout
+            if _probe_timeout_s is None
+            else min(
+                handoff_timeout,
+                _validate_handoff_timeout(_probe_timeout_s, "_probe_timeout_s"),
+            )
+        )
         cleanup_timeout = _validate_handoff_timeout(cleanup_timeout_s, "cleanup_timeout_s")
         max_file_bytes = _validate_max_protected_file_bytes(max_protected_file_bytes)
         guest_root = _validate_guest_root(default_cwd)
@@ -944,7 +953,7 @@ class E2BRunner(Runner):
                         cwd="/",
                         user=resolved_guest,
                         envs=_handoff_command_env(),
-                        timeout=handoff_timeout,
+                        timeout=probe_timeout,
                     ),
                     phase="hardening",
                     reason="guest workspace setup",
@@ -953,7 +962,7 @@ class E2BRunner(Runner):
                     runner._sandbox,
                     default_cwd=runner.default_cwd,
                     guest_user=resolved_guest,
-                    operation_timeout_s=handoff_timeout,
+                    operation_timeout_s=probe_timeout,
                     max_file_bytes=max_file_bytes,
                 )
                 await _run_handoff_command(
@@ -961,7 +970,7 @@ class E2BRunner(Runner):
                         _HARDEN_GUEST_SCRIPT,
                         user="root",
                         envs=_handoff_command_env(CAYU_GUEST_USER=resolved_guest),
-                        timeout=handoff_timeout,
+                        timeout=probe_timeout,
                     ),
                     phase="hardening",
                     reason="metadata and privilege hardening",
@@ -976,7 +985,7 @@ class E2BRunner(Runner):
                 await _verify_guest_handoff(
                     runner,
                     protected_assets=protected_assets,
-                    timeout_s=handoff_timeout,
+                    timeout_s=probe_timeout,
                 )
                 if guest_setup is not None:
                     await guest_setup(runner)
@@ -987,7 +996,7 @@ class E2BRunner(Runner):
                 await _verify_guest_handoff(
                     runner,
                     protected_assets=protected_assets,
-                    timeout_s=handoff_timeout,
+                    timeout_s=probe_timeout,
                 )
                 return runner
             finally:
@@ -1052,6 +1061,7 @@ class E2BRunner(Runner):
         env_overlay: Mapping[str, str] | None = None,
         guest_user: str = "user",
         handoff_timeout_s: float = DEFAULT_E2B_HANDOFF_TIMEOUT_SECONDS,
+        _probe_timeout_s: float | None = None,
         cleanup_timeout_s: float = DEFAULT_E2B_HANDOFF_CLEANUP_TIMEOUT_SECONDS,
         bootstrap: Callable[[E2BGuestProvisioner], Awaitable[None]] | None = None,
         guest_setup: Callable[[E2BRunner], Awaitable[None]] | None = None,
@@ -1068,6 +1078,14 @@ class E2BRunner(Runner):
         resolved_handoff_id = require_durable_clean_nonblank(handoff_id, "handoff_id")
         resolved_guest = _validate_hardened_guest_user(guest_user)
         handoff_timeout = _validate_handoff_timeout(handoff_timeout_s, "handoff_timeout_s")
+        probe_timeout = (
+            handoff_timeout
+            if _probe_timeout_s is None
+            else min(
+                handoff_timeout,
+                _validate_handoff_timeout(_probe_timeout_s, "_probe_timeout_s"),
+            )
+        )
         _validate_handoff_timeout(cleanup_timeout_s, "cleanup_timeout_s")
         _validate_handoff_callback(bootstrap, "bootstrap")
         module = _e2b_module(e2b_module)
@@ -1110,7 +1128,7 @@ class E2BRunner(Runner):
                     _HARDEN_GUEST_SCRIPT,
                     user="root",
                     envs=_handoff_command_env(CAYU_GUEST_USER=resolved_guest),
-                    timeout=handoff_timeout,
+                    timeout=probe_timeout,
                 ),
                 phase="hardening",
                 reason="recovered guest privilege hardening",
@@ -1119,7 +1137,7 @@ class E2BRunner(Runner):
                 runner._sandbox,
                 default_cwd=runner.default_cwd,
                 guest_user=resolved_guest,
-                operation_timeout_s=handoff_timeout,
+                operation_timeout_s=probe_timeout,
                 max_file_bytes=DEFAULT_E2B_PROTECTED_FILE_MAX_BYTES,
                 allow_existing_exact=True,
             )
@@ -1129,7 +1147,7 @@ class E2BRunner(Runner):
             await _verify_guest_handoff(
                 runner,
                 protected_assets=protected_assets,
-                timeout_s=handoff_timeout,
+                timeout_s=probe_timeout,
             )
             if guest_setup is not None:
                 await guest_setup(runner)
@@ -1138,7 +1156,7 @@ class E2BRunner(Runner):
             await _verify_guest_handoff(
                 runner,
                 protected_assets=protected_assets,
-                timeout_s=handoff_timeout,
+                timeout_s=probe_timeout,
             )
             return runner
         except BaseException:

@@ -25,6 +25,7 @@ from cayu.egress._docker_diagnostics import docker_setup_failure
 from cayu.egress._remote_adapter import run_enforcement_preflight
 from cayu.egress.adapter import EgressBinding, RunnerFinalizationResult, VirtualEgressRunnerRequest
 from cayu.egress.errors import DockerEgressReconnectError, InvalidEgressReconnectMetadataError
+from cayu.environments._setup_files import setup_files_entries_sha256
 from cayu.runners.docker import DockerRunner, docker_host_mount
 from cayu.vaults import SecretRedactor
 
@@ -864,6 +865,11 @@ class DockerReconnect:
                         }
                     ]
                 ),
+                *(
+                    []
+                    if not request.setup_files
+                    else [{"setup_files": setup_files_entries_sha256(request.setup_files)}]
+                ),
             ]
         )
         if identity is not None and identity["runner_configuration"] != runner_configuration:
@@ -882,6 +888,7 @@ class DockerReconnect:
                 seccomp_profile=seccomp_profile,
                 setup_commands=request.setup_commands,
                 setup_command_timeout_s=request.setup_command_timeout_s,
+                setup_files=request.setup_files,
                 docker_cli_env_allowlist=self.adapter._docker_cli_env_allowlist,
             )
             runner = cast("_OwnedDockerRunner", runner)

@@ -8,7 +8,8 @@ until the supported extension contract and compatibility tiers are finalized.
   to the sandbox through a ``ProxyExposure``, and returns an ``EgressBinding``
   whose teardown revokes grants before releasing the exposure and listener.
 - ``run_setup_commands`` runs a request's setup commands through
-  ``Runner.exec_system``; ``run_enforcement_preflight`` proves proxy
+  ``Runner.exec_system`` (staging ``request.setup_files`` first through
+  ``Runner.exec`` as the sandbox user); ``run_enforcement_preflight`` proves proxy
   reachability and direct-egress denial inside the guest and returns the
   observation time.
 - ``virtual_egress_execution_capability_evidence`` builds the execution

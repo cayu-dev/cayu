@@ -1592,6 +1592,18 @@ Notes on the Docker adapter:
 - `setup_commands` run on the enforced network with the egress overlay applied, so they are
   subject to the **same egress policy** as the app. Bake tools that need arbitrary hosts into the
   image rather than installing them from `setup_commands` under `virtual_egress`.
+- `setup_files` (`Mapping[str, bytes | Path]`) on `VirtualEgressEnvironmentFactory` stages files
+  relative to the sandbox's working directory after the sandbox and its network are up and before
+  the first setup command runs, as the user the sandbox runs as, through the runner's own exec
+  path. Staged files stay in the sandbox afterwards and the egress policy does not change, which
+  lets a sandbox whose policy denies package indexes install pre-downloaded, hash-locked wheels in
+  `setup_commands`. Absolute or escaping paths, missing host files, combining `setup_files` with
+  `host_workspace_path` or `host_workspace_path_factory`, and adapters whose `supports_setup_files`
+  attribute is false are refused at factory construction. If any write fails, the sandbox is
+  removed and creation fails with an error naming the relative path, never the file content.
+  Reconnecting to a sandbox that already completed setup writes nothing again, and each staged
+  file's normalized relative path and SHA-256 digest participate in reconnect setup matching and the
+  factory's profile identity (omitting `setup_files` leaves both unchanged).
 
 The Lambda MicroVM adapter uses `VpcTaskProxyExposure` to advertise the trusted
 Fargate task's private IPv4 address. Startup proves the proxy and session CA work

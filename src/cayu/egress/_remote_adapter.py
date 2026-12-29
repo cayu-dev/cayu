@@ -27,6 +27,7 @@ from cayu.egress.grants import VirtualCredentialGrant
 from cayu.egress.proxy_exposure import ExposedProxy, HttpProxyEndpoint, ProxyExposure
 from cayu.egress.proxy_server import SessionCertificateAuthority, TransparentEgressProxyServer
 from cayu.environments._setup_commands import setup_command_failure_message
+from cayu.environments._setup_files import stage_setup_files
 from cayu.runners.base import ExecCommand, Runner
 from cayu.vaults import SecretRedactor
 
@@ -275,14 +276,25 @@ async def run_setup_commands(
     *,
     shell: Callable[[str], ExecCommand] = ExecCommand.bash,
 ) -> None:
-    """Run each setup command through ``Runner.exec_system``; fail on the first error.
+    """Stage ``request.setup_files`` and run ``request.setup_commands``; fail on the first error.
 
-    ``shell`` turns a command string into the command to run (bash by default).
-    Each command is bounded by ``request.setup_command_timeout_s``. The error
-    ends with the last lines of the command's output, with the environment
-    overlay's values redacted and credential shapes masked.
+    Files are written first into the sandbox working directory as the sandbox
+    user through ``runner.exec``, before the first setup command runs. ``shell``
+    turns each command string into the command to run through
+    ``Runner.exec_system`` (bash by default). Each file write and command is
+    bounded by ``request.setup_command_timeout_s``. A file failure names the
+    relative path and never its content; a command failure ends with the last
+    lines of the command's output, with the environment overlay's values
+    redacted and credential shapes masked.
     """
 
+    if request.setup_files:
+        await stage_setup_files(
+            runner,
+            request.setup_files,
+            label=f"{request.runner_kind} setup file",
+            timeout_s=request.setup_command_timeout_s,
+        )
     for command in request.setup_commands:
         result = await runner.exec_system(
             shell(command),

@@ -128,6 +128,16 @@ What the container can and cannot do:
 - Host files are not mounted unless you pass `host_workspace_path`.
 - `setup_commands` run as the same restricted user, not root. Bake system
   packages into the image.
+- When you cannot build a custom image (for example, on a catalog image where
+  the egress policy denies package indexes), pass `setup_files` on
+  `VirtualEgressEnvironmentFactory`: a mapping of paths relative to the sandbox
+  working directory to `bytes` or host `Path` files (such as a hash-locked
+  `requirements.txt` and pre-downloaded wheels). Cayu writes them into the
+  working directory as the sandbox user after the network is up and before the
+  first setup command runs, so `setup_commands` can install them offline with
+  `pip install --no-index --require-hashes`; they stay in the sandbox
+  afterwards and the egress policy does not change. `setup_files` cannot be
+  combined with `host_workspace_path` or `host_workspace_path_factory`.
 - The runner also has `exec_stream` for binary stdin and stdout (for example a
   tar of the repository), and `runner.name` is the container's name.
 - Each session also starts a small sidecar container that links the internal

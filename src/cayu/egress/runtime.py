@@ -25,6 +25,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypeVar
 
@@ -125,6 +126,7 @@ from cayu.egress.transitions import (
 )
 from cayu.environments._cleanup_handoff import keep_cleanup_owners
 from cayu.environments._setup_commands import validate_setup_command_timeout
+from cayu.environments._setup_files import setup_files_sha256, validate_setup_files
 from cayu.environments.admission import (
     _REQUIRED_LIVE_OBSERVATIONS,
     ExecutionAdmissionCandidate,
@@ -309,7 +311,11 @@ _RECONNECT_COMMON_FIELDS = {
     "environment_name",
     "capability",
 }
-_RECONNECT_OPTIONAL_FIELDS = {"allocation_fingerprint", "public_web_authority_fingerprint"}
+_RECONNECT_OPTIONAL_FIELDS = {
+    "allocation_fingerprint",
+    "public_web_authority_fingerprint",
+    "setup_files_sha256",
+}
 _SUPPORTED_RECONNECT_FIELDS = _RECONNECT_COMMON_FIELDS | _RECONNECT_OPTIONAL_FIELDS | {"identity"}
 _UNSUPPORTED_RECONNECT_FIELDS = _RECONNECT_COMMON_FIELDS | _RECONNECT_OPTIONAL_FIELDS | {"reason"}
 _REPLAYABLE_AUTHORITY_KEY_PARTS = {
@@ -402,6 +408,13 @@ def _parse_reconnect_metadata(
         except (TypeError, ValueError) as exc:
             raise InvalidEgressReconnectMetadataError(
                 "Virtual-egress reconnect metadata has an invalid allocation fingerprint."
+            ) from exc
+    if "setup_files_sha256" in metadata:
+        try:
+            _validate_environment_fingerprint(metadata["setup_files_sha256"])
+        except (TypeError, ValueError) as exc:
+            raise InvalidEgressReconnectMetadataError(
+                "Virtual-egress reconnect metadata has an invalid setup_files_sha256."
             ) from exc
     identity: dict[str, Any] | None = None
     if capability == "supported":
@@ -549,6 +562,24 @@ def _reject_replayable_authority(value: Any, *, path: str = "identity") -> None:
             _reject_replayable_authority(item, path=f"{path}[{index}]")
 
 
+def _execution_profile_identity_with_setup_files(
+    identity: ExecutionProfileBehaviorIdentity | None,
+    setup_files_digest: str | None,
+) -> ExecutionProfileBehaviorIdentity | None:
+    """Fold staged setup-file digests into an explicit factory profile identity."""
+
+    if identity is None or setup_files_digest is None:
+        return identity
+    combined = sha256(
+        f"{identity.implementation_version}\0setup_files\0{setup_files_digest}".encode()
+    ).hexdigest()
+    return ExecutionProfileBehaviorIdentity(
+        name=identity.name,
+        behavior_version=identity.behavior_version,
+        implementation_version=f"sha256:{combined}",
+    )
+
+
 def _virtual_egress_environment_authority(
     identity: ExecutionProfileBehaviorIdentity | None,
 ) -> ExecutionEnvironmentAuthority:
@@ -602,6 +633,14 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
     300 s); a failure names the command's exit code or timeout and ends with
     a masked tail of its output.
 
+    ``setup_files`` stages host files or raw bytes at paths relative to the
+    sandbox's working directory before the first setup command runs, as the
+    user the sandbox runs as. They remain in the sandbox afterwards, and the
+    egress policy does not change. Absolute or escaping paths, missing host
+    files, combining ``setup_files`` with ``host_workspace_path`` or
+    ``host_workspace_path_factory``, and adapters whose ``supports_setup_files``
+    attribute is not true are refused at construction.
+
     ``environment`` sets fixed, non-secret variables in every sandbox: a region,
     a placeholder an SDK requires, a switch that turns a lookup off. They are
     added after the adapter's own variables and before the credentials'. A name
@@ -622,6 +661,7 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
         image: str = DEFAULT_SANDBOX_IMAGE,
         setup_commands: Sequence[str] = (),
         setup_command_timeout_s: int = DEFAULT_SETUP_COMMAND_TIMEOUT_SECONDS,
+        setup_files: Mapping[str, bytes | Path] | None = None,
         environment: Mapping[str, str] = MappingProxyType({}),
         adapter: SandboxEgressAdapter | None = None,
         adapter_registry: EgressAdapterRegistry | None = None,
@@ -734,6 +774,8 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
         self._image = image
         self._setup_commands = tuple(setup_commands)
         self._setup_command_timeout_s = validate_setup_command_timeout(setup_command_timeout_s)
+        self._setup_files = validate_setup_files(setup_files)
+        self._setup_files_sha256 = setup_files_sha256(self._setup_files)
         self._environment = _validate_fixed_environment(environment, credentials)
         if selected_runner_kind == "docker":
             # Docker passes the overlay through an env file, which has no line breaks.
@@ -767,6 +809,13 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
         if host_workspace_path_factory is not None and selected_runner_kind != "docker":
             raise UnsupportedEgressError(
                 "host_workspace_path_factory is supported only by the Docker egress adapter."
+            )
+        if self._setup_files and (
+            host_workspace_path is not None or host_workspace_path_factory is not None
+        ):
+            raise ValueError(
+                "setup_files cannot be combined with host_workspace_path or "
+                "host_workspace_path_factory; place the files in the host directory directly."
             )
         self._workspace_factory = workspace_factory
         self._host_workspace_path = host_workspace_path
@@ -824,8 +873,14 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 f"({largest_response} bytes)."
             )
         self._response_buffer_budget = response_buffer_budget
-        self._execution_profile_identity = copy_execution_profile_behavior_identity(
-            execution_profile_identity
+        adapter_for_authority = self._adapter or self._resolve_adapter(None)
+        if self._setup_files and adapter_for_authority.supports_setup_files is not True:
+            raise UnsupportedEgressError(
+                f"Runner {self._runner_kind!r} egress adapter does not support staging setup_files."
+            )
+        self._execution_profile_identity = _execution_profile_identity_with_setup_files(
+            copy_execution_profile_behavior_identity(execution_profile_identity),
+            self._setup_files_sha256,
         )
         self._execution_environment_authority = _virtual_egress_environment_authority(
             self._execution_profile_identity
@@ -860,7 +915,6 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 approved_destination_bindings=len(approved_bindings),
                 limit=EGRESS_AUTHORITY_MAX_BINDINGS,
             )
-        adapter_for_authority = self._adapter or self._resolve_adapter(None)
         authority_source = egress_authority_source
         policy_version = egress_policy_version
         if self._execution_profile_identity is not None:
@@ -1456,6 +1510,10 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
         loop = asyncio.get_running_loop()
         adapter = self._adapter or self._resolve_adapter(loop)
         runner_kind = adapter.runner_kind
+        if self._setup_files and adapter.supports_setup_files is not True:
+            raise UnsupportedEgressError(
+                f"Runner {runner_kind!r} egress adapter does not support staging setup_files."
+            )
         self._require_remote_allocation_supported(
             request,
             adapter,
@@ -1480,6 +1538,11 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
             if stored_public_authority != expected_public_authority:
                 raise InvalidEgressReconnectMetadataError(
                     "Public-web reconnect authority fingerprint changed or is missing."
+                )
+            stored_setup_files = request.reconnect_metadata.get("setup_files_sha256")
+            if stored_setup_files != self._setup_files_sha256:
+                raise InvalidEgressReconnectMetadataError(
+                    "Virtual-egress reconnect setup_files digest changed or is missing."
                 )
         reconnect_identity = _parse_reconnect_metadata(
             request,
@@ -1581,6 +1644,7 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 guest_ca_path=guest_ca_path,
                 setup_commands=self._setup_commands,
                 setup_command_timeout_s=self._setup_command_timeout_s,
+                setup_files=self._setup_files,
                 egress_destinations=_ordered_destinations(
                     grants,
                     self._approved_destinations,
@@ -1649,6 +1713,8 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 reconnect_metadata["public_web_authority_fingerprint"] = (
                     self._egress_authority_identity.fingerprint
                 )
+            if self._setup_files_sha256 is not None:
+                reconnect_metadata["setup_files_sha256"] = self._setup_files_sha256
             if allocation is not None:
                 if allocation.state is EnvironmentAllocationState.DISPATCHED:
                     identity = adapter_reconnect_metadata or {}

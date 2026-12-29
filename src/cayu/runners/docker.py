@@ -2600,6 +2600,7 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         close_action: DockerCloseAction = "remove",
         setup_commands: tuple[str, ...] = (),
         setup_command_timeout_s: int = 300,
+        setup_files: Mapping[str, bytes] | None = None,
         docker_path: str | None = None,
         replace: bool = True,
         cancel_timeout_s: float | None = DEFAULT_RUNNER_CANCEL_TIMEOUT_SECONDS,
@@ -2748,6 +2749,11 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             raise ValueError(
                 "setup_command_timeout_s must be a positive integer number of seconds."
             )
+        from cayu.environments._setup_files import stage_setup_files, validate_setup_files_bytes
+
+        validated_setup_files = validate_setup_files_bytes(setup_files)
+        if validated_setup_files and mount_path is not None:
+            raise ValueError("DockerRunner.create forbids setup_files when mount_path is set.")
         environment_overlay = dict(env_overlay) if env_overlay else {}
         # Setup and diagnostics must use the same preflight-owned overlay as
         # the returned runner, even if caller data changes during allocation.
@@ -2791,6 +2797,8 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                 raise ValueError(
                     "Evidence-bearing Docker creation requires tools baked into the image."
                 )
+            if validated_setup_files:
+                raise ValueError("Evidence-bearing Docker creation forbids staging setup_files.")
             if validated_secret_env or env_overlay:
                 raise ValueError(
                     "Evidence-bearing Docker creation forbids workload secret injection."
@@ -2903,6 +2911,42 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             # plain docker's default exec user is root, so no chmod needed). Bind
             # mode reuses the existing host dir, so skip (and never chmod the host).
             if mount_path is None:
+                mkdir_script = f"mkdir -p {shlex.quote(default_cwd)}"
+                if validated_setup_files and owned_restrictions is None:
+                    # A custom image may declare a non-root USER without
+                    # workload_restrictions. Creating default_cwd as root would
+                    # leave it root-owned and unwritable by staging_runner
+                    # (which runs as the container's default user). Give a
+                    # newly created directory to the container's default user.
+                    user_probe = await _run_docker(
+                        docker,
+                        [
+                            "exec",
+                            container_reference,
+                            "sh",
+                            "-c",
+                            'printf "%s:%s" "$(id -u)" "$(id -g)"',
+                        ],
+                        docker_cli_env_allowlist=docker_cli_allowlist,
+                    )
+                    if user_probe.exit_code != 0:
+                        detail = _docker_lifecycle_detail(
+                            user_probe.stderr,
+                            _docker_lifecycle_redactor(env_overlay, docker_cli_allowlist),
+                        )
+                        raise RuntimeError(f"docker workspace user probe failed: {detail}")
+                    guest_uid_gid = user_probe.stdout.strip()
+                    if (
+                        guest_uid_gid
+                        and guest_uid_gid != "0:0"
+                        and re.fullmatch(r"[0-9]+:[0-9]+", guest_uid_gid) is not None
+                    ):
+                        quoted_cwd = shlex.quote(default_cwd)
+                        mkdir_script = (
+                            f"if [ ! -e {quoted_cwd} ]; then "
+                            f"mkdir -p {quoted_cwd} && chown {guest_uid_gid} {quoted_cwd}; "
+                            f"else mkdir -p {quoted_cwd}; fi"
+                        )
                 made = await _run_docker(
                     docker,
                     [
@@ -2912,7 +2956,7 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                         container_reference,
                         "sh",
                         "-c",
-                        f"mkdir -p {shlex.quote(default_cwd)}",
+                        mkdir_script,
                     ],
                     docker_cli_env_allowlist=docker_cli_allowlist,
                 )
@@ -2939,10 +2983,36 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             # overlay applied, so any setup traffic is brokered like the app's —
             # it is subject to the same egress policy, so bake tools that need
             # arbitrary hosts into the image rather than installing them here.
+            if validated_setup_files:
+                staging_runner = cls(
+                    name,
+                    image=image,
+                    default_cwd=default_cwd,
+                    close_action="none",
+                    docker_path=docker,
+                    cancel_timeout_s=cancel_timeout,
+                    cancellation_cleanup=cancellation_policy,
+                    timeout_cleanup=timeout_policy,
+                    credential_mode=mode,
+                    allow_raw_secret_env=allow_raw_secret_env,
+                    env_overlay=environment_overlay,
+                    _env_overlay_secret_values_present=_env_overlay_secret_values_present,
+                    docker_cli_env_allowlist=docker_cli_allowlist,
+                    _container_id=owned_container_id,
+                    _workload_restrictions=owned_restrictions,
+                )
+                await stage_setup_files(
+                    staging_runner,
+                    validated_setup_files,
+                    label="docker setup file",
+                    timeout_s=setup_command_timeout_s,
+                )
             setup_environment = dict(env_overlay or {})
             for cmd in setup_commands:
                 with runner_env_file(setup_environment) as setup_env_file:
                     setup_argv = ["exec", "-u", helper_user]
+                    if validated_setup_files:
+                        setup_argv += ["-w", default_cwd]
                     if setup_env_file is not None:
                         setup_argv += ["--env-file", setup_env_file]
                     setup_argv += [container_reference, "sh", "-c", cmd]

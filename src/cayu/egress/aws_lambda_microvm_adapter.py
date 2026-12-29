@@ -171,6 +171,7 @@ class LambdaMicroVMEgressAdapter(SandboxEgressAdapter):
     allocation_adapter_generation = "virtual-egress-client-token-v1"
     supports_reconnect = True
     supports_allocation_fingerprint = True
+    supports_setup_files = True
 
     def execution_admission_evidence_for(self, requirements):
         return self._execution_admission_executable_declaration(requirements)
@@ -643,7 +644,8 @@ class LambdaMicroVMEgressAdapter(SandboxEgressAdapter):
             self._runner_environment_names[runner] = request.environment_name
         try:
             await _install_ca(runner, request)
-            await run_setup_commands(runner, request)
+            if owns_allocation or not request.setup_files:
+                await run_setup_commands(runner, request)
             preflight_observed_at = await run_enforcement_preflight(
                 runner,
                 request,

@@ -89,6 +89,7 @@ class E2BEgressAdapter(SandboxEgressAdapter):
     process_external_allocation = True
     allocation_provider = "e2b"
     allocation_adapter_generation = "virtual-egress-hardened-v1"
+    supports_setup_files = True
     egress_authority_cutover_strategy = EgressAuthorityCutoverStrategy.FRESH_AUTHORITY_PATH
 
     def execution_capability_evidence(
@@ -271,7 +272,10 @@ class E2BEgressAdapter(SandboxEgressAdapter):
         handoff_timeout_s = (
             DEFAULT_E2B_HANDOFF_TIMEOUT_SECONDS
             + ((1 + bool(request.setup_commands)) * self._preflight_timeout_s)
-            + (len(request.setup_commands) * request.setup_command_timeout_s)
+            + (
+                (len(request.setup_commands) + len(request.setup_files))
+                * request.setup_command_timeout_s
+            )
         )
         try:
             if allow_create:
@@ -286,6 +290,7 @@ class E2BEgressAdapter(SandboxEgressAdapter):
                     env_overlay=request.env_overlay,
                     guest_user="user",
                     handoff_timeout_s=handoff_timeout_s,
+                    _probe_timeout_s=DEFAULT_E2B_HANDOFF_TIMEOUT_SECONDS,
                     cleanup_timeout_s=DEFAULT_EGRESS_TEARDOWN_TIMEOUT_SECONDS,
                     bootstrap=bootstrap,
                     guest_setup=guest_setup,
@@ -302,6 +307,7 @@ class E2BEgressAdapter(SandboxEgressAdapter):
                 env_overlay=request.env_overlay,
                 guest_user="user",
                 handoff_timeout_s=handoff_timeout_s,
+                _probe_timeout_s=DEFAULT_E2B_HANDOFF_TIMEOUT_SECONDS,
                 cleanup_timeout_s=DEFAULT_EGRESS_TEARDOWN_TIMEOUT_SECONDS,
                 bootstrap=bootstrap,
                 guest_setup=guest_setup,

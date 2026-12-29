@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import posixpath
 import secrets
 from collections.abc import Collection, Iterable, Iterator, Sequence
@@ -1842,12 +1843,30 @@ class RunnerWorkspace(
         when the write fails, is cancelled, or the process sending it dies.
         """
 
+        await self._write_bytes(path, content, timeout_s=None, discard_on_failure=True)
+
+    async def _write_bytes(
+        self,
+        path: str,
+        content: bytes,
+        *,
+        timeout_s: float | None,
+        discard_on_failure: bool,
+        isolated_python: bool = False,
+    ) -> None:
         path = _validate_relative_path(path)
         self._require_path_allowed(path)
         if type(content) is not bytes:
             raise TypeError("Workspace write content must be bytes.")
+        deadline = None if timeout_s is None else asyncio.get_running_loop().time() + timeout_s
         if self._exceeds_stdin_bound(path, content):
-            await self._write_parts(path, content)
+            await self._write_parts(
+                path,
+                content,
+                deadline=deadline,
+                discard_on_failure=discard_on_failure,
+                isolated_python=isolated_python,
+            )
             return
         payload = {
             "path": path,
@@ -1858,6 +1877,8 @@ class RunnerWorkspace(
                 "write",
                 stdin=json.dumps(payload),
                 output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+                timeout_s=self._remaining_exec_timeout_s(deadline),
+                isolated_python=isolated_python,
             )
         except ValueError:
             # A deferred runner knows its bound only once a command has started it. A
@@ -1866,7 +1887,22 @@ class RunnerWorkspace(
                 raise
         else:
             return
-        await self._write_parts(path, content)
+        await self._write_parts(
+            path,
+            content,
+            deadline=deadline,
+            discard_on_failure=discard_on_failure,
+            isolated_python=isolated_python,
+        )
+
+    @staticmethod
+    def _remaining_exec_timeout_s(deadline: float | None) -> int | None:
+        if deadline is None:
+            return None
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError("Workspace write deadline expired.")
+        return max(1, math.ceil(remaining))
 
     def _exceeds_stdin_bound(self, path: str, content: bytes) -> bool:
         bound = self._runner.max_exec_stdin_bytes
@@ -1877,7 +1913,15 @@ class RunnerWorkspace(
         )
         return request + 4 * ((len(content) + 2) // 3) > bound
 
-    async def _write_parts(self, path: str, content: bytes) -> None:
+    async def _write_parts(
+        self,
+        path: str,
+        content: bytes,
+        *,
+        deadline: float | None = None,
+        discard_on_failure: bool = True,
+        isolated_python: bool = False,
+    ) -> None:
         bound = self._runner.max_exec_stdin_bytes
         assert bound is not None
         token = secrets.token_hex(16)
@@ -1916,8 +1960,12 @@ class RunnerWorkspace(
                     "write_part",
                     stdin=json.dumps(payload),
                     output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
+                    timeout_s=self._remaining_exec_timeout_s(deadline),
+                    isolated_python=isolated_python,
                 )
         except BaseException as leaving:
+            if not discard_on_failure:
+                raise
             # Best effort: a runner that can't run this keeps only the staged parts, in
             # the guest's temporary directory, until its sandbox ends. In a task of its
             # own, so a second cancellation doesn't stop it.
@@ -2536,14 +2584,23 @@ class RunnerWorkspace(
         *args: str,
         stdin: str | None = None,
         output_limit_bytes: int,
+        timeout_s: int | None = None,
+        isolated_python: bool = False,
     ) -> dict[str, Any]:
-        command, program = _runner_workspace_command(self.python_executable, operation, *args)
-        exec_result = await self._runner.exec(
-            command,
-            cwd=self.cwd,
-            stdin=program + (stdin or ""),
-            output_limit_bytes=output_limit_bytes,
+        command, program = _runner_workspace_command(
+            self.python_executable,
+            operation,
+            *args,
+            isolated_python=isolated_python,
         )
+        exec_kwargs: dict[str, Any] = {
+            "cwd": self.cwd,
+            "stdin": program + (stdin or ""),
+            "output_limit_bytes": output_limit_bytes,
+        }
+        if timeout_s is not None:
+            exec_kwargs["timeout_s"] = timeout_s
+        exec_result = await self._runner.exec(command, **exec_kwargs)
         if exec_result.stdout_truncated:
             raise RuntimeError("Runner workspace operation output exceeded its transfer limit.")
         try:
@@ -2565,7 +2622,11 @@ class RunnerWorkspace(
         return payload
 
 
-def _runner_workspace_command(python_executable: str, *args: str) -> tuple[ExecCommand, str]:
+def _runner_workspace_command(
+    python_executable: str,
+    *args: str,
+    isolated_python: bool = False,
+) -> tuple[ExecCommand, str]:
     """Return one operation's command and the program to send ahead of its stdin.
 
     The program embeds the descriptor guard and is close to the largest single
@@ -2578,7 +2639,13 @@ def _runner_workspace_command(python_executable: str, *args: str) -> tuple[ExecC
         program = _split_write_program(program)
     elif args[0] == _WRITE_OBSTACLE_OPERATION:
         program = _program_with(program, _WRITE_OBSTACLE_SOURCE)
-    command = ExecCommand.process(python_executable, "-c", guest_program_bootstrap(program), *args)
+    python_flags = ("-I", "-c") if isolated_python else ("-c",)
+    command = ExecCommand.process(
+        python_executable,
+        *python_flags,
+        guest_program_bootstrap(program),
+        *args,
+    )
     return command, program
 
 

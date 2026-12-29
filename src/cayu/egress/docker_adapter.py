@@ -398,6 +398,7 @@ class DockerEgressAdapter(SandboxEgressAdapter):
 
     process_external_allocation = False
     supports_allocation_fingerprint = True
+    supports_setup_files = True
     egress_authority_cutover_strategy = EgressAuthorityCutoverStrategy.FRESH_AUTHORITY_PATH
 
     def execution_capability_evidence(
@@ -1018,6 +1019,7 @@ class DockerEgressAdapter(SandboxEgressAdapter):
             seccomp_profile=self._seccomp_profile_for_image(request.image),
             setup_commands=request.setup_commands,
             setup_command_timeout_s=request.setup_command_timeout_s,
+            setup_files=request.setup_files,
             docker_cli_env_allowlist=self._docker_cli_env_allowlist,
             workload_restrictions=self._workload_restrictions,
         )

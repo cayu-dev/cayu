@@ -121,6 +121,7 @@ class KubernetesSandboxEgressAdapter(SandboxEgressAdapter):
     allocation_adapter_generation = "kubernetes-sandbox/1"
     supports_reconnect = False
     supports_allocation_fingerprint = True
+    supports_setup_files = True
 
     def __init__(
         self,

@@ -176,6 +176,7 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
     runner_kind = _AgentBrokerSandboxRunner.isolation
     process_external_allocation = False
     supports_reconnect = False
+    supports_setup_files = True
 
     def __init__(
         self,

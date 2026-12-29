@@ -599,6 +599,18 @@ class VirtualEgressRunnerRequest:
     #: The factory request's ``ownership_epoch``: an adapter whose provider
     #: fences attaches by epoch passes it on every create and reconnect.
     ownership_epoch: int | None = None
+    #: Files to write relative to the sandbox working directory before
+    #: ``setup_commands`` run, already normalized and snapshotted as bytes.
+    setup_files: Mapping[str, bytes] = field(
+        default_factory=lambda: MappingProxyType({}),
+        repr=False,
+    )
+
+    def __post_init__(self) -> None:
+        if self.setup_files:
+            from cayu.environments._setup_files import validate_setup_files_bytes
+
+            object.__setattr__(self, "setup_files", validate_setup_files_bytes(self.setup_files))
 
 
 @dataclass(frozen=True)
@@ -803,11 +815,23 @@ class SandboxEgressAdapter(ABC):
     supports_reconnect: bool = False
     #: Exact allocation identity may be available independently of authority adoption.
     supports_allocation_fingerprint: bool = False
+    #: True only when runner creation stages ``request.setup_files`` before
+    #: ``request.setup_commands`` run.
+    supports_setup_files: bool = False
     #: How this adapter can adopt a new egress authority at a quiescent boundary.
     #: Missing declarations remain fail-closed rather than implying a hot update.
     egress_authority_cutover_strategy: EgressAuthorityCutoverStrategy = (
         EgressAuthorityCutoverStrategy.UNSUPPORTED
     )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # Fail closed when a subclass replaces runner creation without
+        # explicitly declaring whether its new path stages setup_files.
+        if "supports_setup_files" not in cls.__dict__ and (
+            "create_runner" in cls.__dict__ or "create_or_recover_runner" in cls.__dict__
+        ):
+            cls.supports_setup_files = False
 
     @abstractmethod
     async def prepare(
