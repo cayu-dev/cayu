@@ -1013,6 +1013,33 @@ class SessionAbandonment:
                         inactive_for_seconds=inactive_for_seconds,
                     )
                 )
+            if (
+                IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT not in passes[-1].actions
+                and IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE in passes[-1].actions
+                and passes[-1].status is SessionStatus.INTERRUPTED
+                and pending_round is not None
+                and self._agent_registered(session.agent_name)
+                and await self._environment_unregistered(session_id)
+            ):
+                # Recovery without the environment finished the interrupted run's own
+                # terminal evidence and bumped last_activity_at while claiming it; verify
+                # nothing else intervened across those two epoch steps before abandoning.
+                repaired = await self._session_store.load(session_id)
+                if (
+                    repaired is None
+                    or repaired.instance_id != session.instance_id
+                    or repaired.status is not SessionStatus.INTERRUPTED
+                    or repaired.run_epoch != session.run_epoch + 2
+                ):
+                    raise SessionStatusConflict("Session changed before it was abandoned.")
+                passes.append(
+                    await self._abandon_without_environment(
+                        repaired,
+                        reason=reason,
+                        metadata=metadata,
+                        inactive_for_seconds=0,
+                    )
+                )
             if IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT not in passes[-1].actions:
                 return _merged_recovery_results(passes)
         # A second, ordinary pass publishes the terminal evidence and finalizes

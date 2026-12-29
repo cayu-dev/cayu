@@ -1568,6 +1568,7 @@ class SessionFinalization:
         observed_at: datetime | None = None,
         event_id: str | None = None,
         settlement_status: SessionStatus | None = None,
+        allow_released_invocation_authority: bool = False,
         tool_completion_result: ToolCompletionResult | None = None,
     ) -> Event | None:
         interaction_id = _current_session_interaction_id(session.id)
@@ -1609,6 +1610,16 @@ class SessionFinalization:
             checkpoint = await self.session_store.load_checkpoint(session.id)
             active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
             if active_profile is not None:
+                if (
+                    allow_released_invocation_authority
+                    and session.status is settlement_status
+                    and active_invocation_execution_profile_is_released(
+                        active_profile,
+                        session_id=session.id,
+                        run_epoch=session.run_epoch,
+                    )
+                ):
+                    return None
                 settlement = await self.session_store.load_invocation_settlement_transition(
                     session.id,
                     expected_session_instance_id=session.instance_id,
@@ -2792,6 +2803,9 @@ class SessionFinalization:
             event_type=event_type,
             status=interaction_status,
             settlement_status=to_status,
+            allow_released_invocation_authority=(
+                invocation_context is None and allow_released_invocation_authority
+            ),
             tool_completion_result=tool_completion_result,
             pending_action_kind=pending_action_kind,
             recovered_active_through=recovered_active_through,
