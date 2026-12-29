@@ -2136,3 +2136,97 @@ test("watchJson clears its guard across query changes and lets other signed-in r
     { unloads: false },
   )
 })
+
+test("plain-page record approval example watches one session and settling it leaves another", async () => {
+  const guide = readFileSync(
+    new URL("../../src/cayu/guides/app-ui.md", import.meta.url),
+    "utf8",
+  )
+  const section = guide.split("### Use the dashboard's Inbox parts")[1].split("\n## ")[0]
+  const snippet = [...section.matchAll(/```js\n([\s\S]*?)```/g)]
+    .map((match) => match[1])
+    .find((block) => block.includes("function watchRecordApproval"))
+  assert.ok(snippet, "plain-page record approval example not found in app-ui.md")
+  const watchRecordApproval = new Function(`${snippet}\nreturn watchRecordApproval`)()
+
+  const server = new FakeServer()
+  let pending = [
+    { ...inboxItem("approval-1"), session_id: "session-1" },
+    { ...inboxItem("approval-2"), session_id: "session-2", decisions: ["deny"] },
+  ]
+  const settledBodies = []
+  let inboxRequests = 0
+  const client = await connect({
+    apiBaseUrl: API,
+    fetch: async (input, init = {}) => {
+      const url = new URL(String(input))
+      const path = url.pathname.slice("/cayu/api".length)
+      if (path === "/inbox") {
+        inboxRequests += 1
+        const kind = url.searchParams.get("kind")
+        const sessionId = url.searchParams.get("session_id")
+        const items = pending.filter(
+          (item) =>
+            (kind === null || item.kind === kind) &&
+            (sessionId === null || item.session_id === sessionId),
+        )
+        return json({ items, issues: [], has_more: false, next_cursor: null })
+      }
+      const settleMatch = path.match(/^\/inbox\/([^/]+)\/settle$/)
+      if (settleMatch && init.method === "POST") {
+        const id = decodeURIComponent(settleMatch[1])
+        const body = JSON.parse(init.body)
+        settledBodies.push({ id, body })
+        const item = pending.find((candidate) => candidate.id === id)
+        assert.ok(item, `unexpected settle for ${id}`)
+        pending = pending.filter((candidate) => candidate.id !== id)
+        return json({ replayed: false, item: { ...settledState(id), session_id: item.session_id } })
+      }
+      return server.fetch(input, init)
+    },
+  })
+
+  const rendered = []
+  let currentActions = null
+  const stop = watchRecordApproval(client, "session-1", (item, actions = null) => {
+    rendered.push(item ? item.id : null)
+    currentActions = actions
+  })
+  await flush()
+
+  assert.deepEqual(rendered, ["approval-1"])
+  assert.ok(currentActions)
+
+  const outcome = await currentActions.approve()
+  assert.equal(outcome.settled, true)
+  assert.equal(outcome.item.id, "approval-1")
+  assert.deepEqual(settledBodies, [{ id: "approval-1", body: { decision: "approve" } }])
+
+  await advance(15_000, 1_000)
+  assert.deepEqual(rendered, ["approval-1", null])
+
+  const remaining = await client.listInbox({ kind: "approval" })
+  assert.deepEqual(
+    remaining.items.map((item) => [item.id, item.session_id]),
+    [["approval-2", "session-2"]],
+  )
+
+  stop()
+
+  // A deny-only approval (for example after its deadline) exposes only `deny`, never `approve`.
+  let denyOnlyActions = null
+  const stopSecond = watchRecordApproval(client, "session-2", (_item, actions = null) => {
+    denyOnlyActions = actions
+  })
+  await flush()
+  assert.deepEqual(Object.keys(denyOnlyActions), ["deny"])
+  assert.equal(denyOnlyActions.approve, undefined)
+  const denied = await denyOnlyActions.deny()
+  assert.equal(denied.settled, true)
+  assert.deepEqual(settledBodies.at(-1), { id: "approval-2", body: { decision: "deny" } })
+  stopSecond()
+
+  const countAfterStop = inboxRequests
+  await assertQuiet(server)
+  assert.equal(inboxRequests, countAfterStop, "no inbox request may follow stop()")
+})

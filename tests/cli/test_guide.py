@@ -1045,6 +1045,32 @@ def test_package_shipped_app_ui_guide_states_the_request_rules(capsys) -> None:
     assert main(["guide", "app-ui#answer-an-unchanged-read-with-a-304"]) == 0
     assert capsys.readouterr().out.startswith("## Answer an unchanged read with a 304")
 
+    assert main(["guide", "app-ui#use-the-dashboards-inbox-parts"]) == 0
+    inbox_parts = capsys.readouterr().out
+    tsx_blocks = re.findall(r"```tsx\n(.*?)```", inbox_parts, re.DOTALL)
+    consumer_main = (root / "tests/dashboard_parts_consumer/app/src/main.tsx").read_text(
+        encoding="utf-8"
+    )
+    for component in ("function RecordApproval", "function RecordList"):
+        matches = [block.strip() for block in tsx_blocks if component in block]
+        assert len(matches) == 1, component
+        assert matches[0] in consumer_main, f"{component} drifted from consumer app"
+
+    inbox_normalized = " ".join(inbox_parts.split())
+    for phrase in (
+        "app.read_tool_call_proposal(session_id)",
+        "app.project_session_id_for_exposure(session_id)",
+        "cayu guide b2b",
+        "human_review_required",
+        "host.inbox.ProtectedReview",
+        "ProtectedReviewPart",
+        "review_reference",
+        "cayu.watchInbox",
+        "cayu.settleInboxItem",
+        "50 items by default",
+    ):
+        assert phrase in inbox_normalized, phrase
+
 
 def test_b2b_guide_runs_the_generated_application(capsys) -> None:
     assert main(["guide", "b2b", "--json"]) == 0

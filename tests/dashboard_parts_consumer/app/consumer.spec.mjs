@@ -146,3 +146,40 @@ test("without a purpose ProtectedReviewPart shows the item read-only", async ({ 
   await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0)
   expect((await record(page)).reviews).toEqual([])
 })
+
+test("RecordApproval shows only its session's approval and clears once settled", async ({ page }) => {
+  await page.goto("/?record=session-1")
+  const card = page.locator('[data-inbox-item="approval-1"]')
+  await expect(card).toBeVisible()
+  await expect(page.locator("[data-inbox-item]")).toHaveCount(1)
+  expect((await record(page)).lists[0]).toMatchObject({ kind: "approval", session_id: "session-1" })
+
+  await card.getByRole("button", { name: "Approve" }).click()
+  await expect(page.locator("[data-inbox-item]")).toHaveCount(0)
+  expect((await record(page)).settles).toEqual([
+    { id: "approval-1", body: { decision: "approve", reason: null } },
+  ])
+})
+
+test("RecordList reads the inbox once for two waiting approvals and settles one from its record", async ({
+  page,
+}) => {
+  await page.goto("/?records=1")
+  const first = page.locator('[data-record="rec-1"]')
+  const second = page.locator('[data-record="rec-2"]')
+  const third = page.locator('[data-record="rec-3"]')
+  await expect(first.locator('[data-inbox-item="approval-1"]')).toBeVisible()
+  await expect(second.locator('[data-inbox-item="approval-2"]')).toBeVisible()
+  await expect(third.locator("[data-inbox-item]")).toHaveCount(0)
+  const initialLists = (await record(page)).lists
+  expect(initialLists).toHaveLength(1)
+  expect(initialLists[0]).toMatchObject({ kind: "approval" })
+  expect(initialLists[0].session_id).toBeUndefined()
+
+  await first.getByRole("button", { name: "Approve" }).click()
+  await expect(first.locator("[data-inbox-item]")).toHaveCount(0)
+  await expect(second.locator('[data-inbox-item="approval-2"]')).toBeVisible()
+  expect((await record(page)).settles).toEqual([
+    { id: "approval-1", body: { decision: "approve", reason: null } },
+  ])
+})

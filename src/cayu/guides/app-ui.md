@@ -636,6 +636,99 @@ function Waiting() {
 // Render <Waiting /> inside <PartsHostProvider value={host}>, under the app's QueryClientProvider.
 ```
 
+To put an approval's card beside the record it belongs to instead of on a
+separate inbox page:
+
+- **One record (React).** Pass the proposal's `session_id` to `useInbox`, and
+  render the component only when the record has a `session_id` (without one, the
+  filter is empty and the card would show everybody's approvals):
+
+```tsx
+function RecordApproval({ session_id }: { session_id: string }) {
+  const { data } = useInbox({ kind: "approval", session_id })
+  if (!data?.items.length) return null
+  return (
+    <>
+      {data.items.map((item) => (
+        <InboxCard key={item.id} item={item} />
+      ))}
+    </>
+  )
+}
+```
+
+- **A list of records (React).** Call `useInbox({ kind: "approval" })` once for
+  the page and match each row by `item.session_id`. Do not call `useInbox` once
+  per row: every call polls. `useInbox` reads one page of the inbox (50 items by
+  default), so a page with more waiting approvals raises `limit` or pages:
+
+```tsx
+function RecordList({
+  records,
+}: {
+  records: { id: string; title: string; session_id: string | null }[]
+}) {
+  const { data } = useInbox({ kind: "approval" })
+  const approvals = data?.items ?? []
+  return (
+    <ul>
+      {records.map((record) => (
+        <li key={record.id} data-record={record.id}>
+          <span>{record.title}</span>
+          {record.session_id &&
+            approvals
+              .filter((item) => item.session_id === record.session_id)
+              .map((item) => <InboxCard key={item.id} item={item} />)}
+        </li>
+      ))}
+    </ul>
+  )
+}
+```
+
+- **Without React.** Use `client.js` directly: `cayu.watchInbox({ kind: "approval", session_id, onChange })`
+  for one record (only when the record has a `session_id`), or without `session_id`
+  for a list (matching each row by `item.session_id`), and `cayu.settleInboxItem`
+  from the buttons:
+
+```js
+function watchRecordApproval(cayu, session_id, render) {
+  return cayu.watchInbox({
+    kind: "approval",
+    session_id,
+    onChange: ({ items }) => {
+      const [item] = items
+      if (!item) return render(null)
+      const actions = Object.fromEntries(
+        item.decisions.map((decision) => [
+          decision,
+          () => cayu.settleInboxItem(item.id, { decision }),
+        ]),
+      )
+      render(item, actions)
+    },
+  })
+}
+```
+
+For all three:
+
+- Read the record's settled state with `app.read_tool_call_proposal(session_id)`
+  using the stored session ID, because a settled item leaves the waiting list.
+  The app needs no decision route and no status column.
+- Pass `app.project_session_id_for_exposure(session_id)` to the browser for
+  inbox filtering and matching. It differs from the stored ID when that holds
+  a secret.
+- `client.js` and the parts use Cayu's operator API, so this is for people who
+  may use it. An app for its own customers uses scoped routes (`cayu guide b2b`).
+- When `getAppInfo()` says `human_review_required`, all three examples need
+  protected review. In React, set `host.inbox.ProtectedReview` to a component
+  that renders `ProtectedReviewPart` with the card's props, a review API and
+  the configured purpose. On a plain page, show the protected review and send
+  its `reference` as `review_reference`;
+  [Follow live sessions with client.js](#follow-live-sessions-with-clientjs)
+  describes both calls.
+
 To show model text (an agent's reply, a model's answer) as Markdown, import
 `Markdown` from `@cayu-tech/dashboard-parts/markdown` and render
 `<Markdown text={reply} />`. It shows raw HTML as text, drops unsafe link targets
