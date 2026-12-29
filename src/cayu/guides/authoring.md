@@ -961,7 +961,10 @@ hand-built resume checks, outbox, attempt counters or flags. Use the part:
   (`cayu guide lost-worker`).
 - Admit an event once with a retry budget: `create_task_once(task_store,
   TaskCreate(..., retry_key=KEY), attempts=N)`, not a lookup before
-  `create_task` (`cayu guide lost-worker#restart-the-task-after-the-worker-is-lost`).
+  `create_task`. A repeat returns the task the key already has, with its current
+  status, unless that task failed, was cancelled or was skipped with attempts
+  left, and racing callers need no handling of their own
+  (`cayu guide lost-worker#restart-the-task-after-the-worker-is-lost`).
 - Queue a task with rows of your own in one transaction: write
   `task_outbox_row(TaskCreate(...))` into a table from `task_outbox_ddl(...)`
   alongside your rows, and drain it with `run_task_outbox` (`SQLiteTaskOutbox`

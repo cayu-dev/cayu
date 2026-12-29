@@ -1558,8 +1558,12 @@ Keep a worker running for maintenance; a stopped process cannot enforce a deadli
 
 Attempt exhaustion becomes durable when the final admitted attempt fails.
 Using all slots blocks new submissions without cancelling admitted attempts.
-Success closes the event and refuses duplicate submissions with
-`TaskEventAlreadyCompleted`. Inspect `task.invocation.event_retry_key` with
+Success closes the event: `create_task` raises `TaskEventAlreadyCompleted` on
+duplicate submissions. For a key managed only through `create_task_once`,
+`create_task_once` returns the completed task instead (`created=False`). If
+multiple attempts were admitted concurrently, it returns the latest admitted
+task, which may still be running or queued. Inspect
+`task.invocation.event_retry_key` with
 `cayu inspect --retry-key KEY` for the policy, deadline, counts and terminal reason.
 
 A declared `max_elapsed_seconds` counts from the event's first admission, queue

@@ -47,6 +47,44 @@ a managed schedule (it needs an explicit `task_id`), so retry a failed scheduled
 task by creating a new one with its own ID. A retry series (`retry_policy`), a graph, a parent, a work contract or a
 session still can't be restartable.
 
+A repeated `create_task_once` call for the same `retry_key` creates nothing while
+that key's task is queued, running or completed, and returns the existing task
+with `created=False`, also when callers race:
+
+```python
+from cayu.tasks import TaskCreate, create_task_once
+
+
+async def handle_webhook(task_store, event_id, payload):
+    queued = await create_task_once(
+        task_store,
+        TaskCreate(
+            type="batch",
+            restartable=True,
+            retry_key=f"webhook:{event_id}",
+            input=payload,
+        ),
+    )
+    if queued.task is None:
+        return {"task_id": None, "status": "deleted", "created": False}
+    return {
+        "task_id": queued.task.id,
+        "status": queued.task.status.value,
+        "created": queued.created,
+        "result": queued.task.result,
+    }
+```
+
+When the key's task failed, was cancelled or was skipped, a repeat queues another
+task while the key has attempts left; once none are left, including with the
+default `attempts=1`, it returns that task with `created=False`.
+
+`create_task_once` does not compare inputs. When `queued.created` is false and
+`queued.task` is not `None`, compare the payload with `queued.task.input` to
+detect a mismatch with the existing task. If retries can create new tasks, store
+the original payload or its digest atomically by key and reject mismatches
+before calling `create_task_once`.
+
 To delete a finished task's data, call `await app.delete_task(task_id)` (or
 `cayu task delete TASK_ID`), then `delete_session` for each session its handler
 started. The input, result, saved steps and progress go; the retry key stays used and

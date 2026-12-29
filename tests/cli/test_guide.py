@@ -4320,6 +4320,103 @@ def test_lost_worker_webhook_job_guide_example_handles_duplicates_loss_and_cance
     asyncio.run(case_cancel_during_first_post())
 
 
+def test_create_task_once_repeat_return_is_documented_and_example_runs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cayu import CayuApp
+    from cayu.tasks import InMemoryTaskStore, TaskQuery, complete_managed_task
+
+    assert main(["guide", "authoring#durable-work"]) == 0
+    authoring = capsys.readouterr().out
+    assert "```" not in authoring
+    authoring_text = " ".join(authoring.split())
+    assert "create_task_once" in authoring_text
+    assert "returns the task the key already has, with its current status" in authoring_text
+    assert "unless that task failed, was cancelled or was skipped with attempts left" in (
+        authoring_text
+    )
+    assert "racing callers need no handling of their own" in authoring_text
+    assert "cayu guide lost-worker#restart-the-task-after-the-worker-is-lost" in authoring_text
+
+    assert main(["guide", "long-running#event-retry-policy"]) == 0
+    long_running = " ".join(capsys.readouterr().out.split())
+    assert "`create_task` raises `TaskEventAlreadyCompleted`" in long_running
+    assert (
+        "For a key managed only through `create_task_once`, "
+        "`create_task_once` returns the completed task instead" in long_running
+    )
+    assert "returns the latest admitted task" in long_running
+
+    assert main(["guide", "lost-worker#restart-the-task-after-the-worker-is-lost"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## Restart the task after the worker is lost\n")
+    section_text = " ".join(section.split())
+    assert "failed, was cancelled or was skipped" in section_text
+    assert "default `attempts=1`" in section_text
+    assert "When `queued.created` is false and `queued.task` is not `None`" in section_text
+    assert "`queued.task.input`" in section_text
+    assert "before calling `create_task_once`" in section_text
+
+    snippets = [
+        block
+        for block in re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+        if "create_task_once" in block
+    ]
+    assert len(snippets) == 1
+    assert "run_tool_call_once" not in snippets[0]
+    namespace: dict[str, Any] = {}
+    exec(compile(snippets[0], "lost-worker-create-task-once-example", "exec"), namespace)
+    handle_webhook = namespace["handle_webhook"]
+
+    async def scenario() -> None:
+        store = InMemoryTaskStore()
+        app = CayuApp(task_store=store, enable_logging=False)
+        payload = {"batch": "2026-12-29"}
+
+        first = await handle_webhook(store, "evt-1", payload)
+        assert first["created"] is True
+        assert first["status"] == "pending"
+        assert first["task_id"] is not None
+        assert first["result"] is None
+        assert len(await store.list_tasks(TaskQuery())) == 1
+
+        queued_repeat = await handle_webhook(store, "evt-1", payload)
+        assert queued_repeat == {
+            "task_id": first["task_id"],
+            "status": "pending",
+            "created": False,
+            "result": None,
+        }
+        assert len(await store.list_tasks(TaskQuery())) == 1
+
+        claimed = await store.claim_task("worker-1", TaskQuery(type="batch"))
+        assert claimed is not None and claimed.id == first["task_id"]
+        await complete_managed_task(store, claimed, "worker-1", {"processed": 2})
+
+        completed_repeat = await handle_webhook(store, "evt-1", payload)
+        assert completed_repeat == {
+            "task_id": first["task_id"],
+            "status": "completed",
+            "created": False,
+            "result": {"processed": 2},
+        }
+        assert len(await store.list_tasks(TaskQuery())) == 1
+
+        await app.delete_task(first["task_id"])
+
+        deleted_repeat = await handle_webhook(store, "evt-1", payload)
+        assert deleted_repeat == {
+            "task_id": None,
+            "status": "deleted",
+            "created": False,
+        }
+        assert await store.list_tasks(TaskQuery()) == []
+        key_state = await store.load_task_retry_key("webhook:evt-1")
+        assert key_state is not None and key_state.attempts == 1
+
+    asyncio.run(scenario())
+
+
 def test_long_running_weekly_report_and_slack_post_once_guides(capsys) -> None:
     from datetime import UTC, datetime, timedelta
 
