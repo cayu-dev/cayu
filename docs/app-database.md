@@ -17,16 +17,17 @@ REVISIONS = [
 db = AppDatabase(app_database_url(Path(__file__).parent))
 
 
-def open_order(connection) -> bool:
+def open_order(connection) -> str:
     lock(connection, "order:42")
-    if connection.execute("SELECT 1 FROM app.orders WHERE id = '42'").fetchone():
-        return False
+    row = connection.execute("SELECT state FROM app.orders WHERE id = '42'").fetchone()
+    if row is not None:
+        return row["state"]
     connection.execute("INSERT INTO app.orders (id, state) VALUES ('42', 'open')")
-    return True
+    return "open"
 
 
 db.migrate(REVISIONS)  # In a deploy step, or before a local start.
-opened = await db.run(open_order)
+state = await db.run(open_order)
 ```
 
 | Piece | What it does |
@@ -184,6 +185,15 @@ These differ, and nothing translates them:
 | An index | `CREATE INDEX i ON app.orders (state)` | `CREATE INDEX app.i ON orders (state)` |
 | A foreign key | `REFERENCES app.orders (id)` | `REFERENCES orders (id)` |
 | Only here | `JSONB`, arrays, `FOR UPDATE`, changing a constraint | |
+| Rows | `dict` (or your `pool=`'s row type) | `sqlite3.Row` |
+
+With `AppDatabase(url)`, read columns by name (`row["col"]`) or call `dict(row)`, which works on
+both. For the same behavior with `pool=`, configure the psycopg pool with
+`kwargs={"row_factory": psycopg.rows.dict_row}`; its default rows are tuples. With the row types
+used by `AppDatabase(url)`, don't use positions (`row[0]`), unpacking, `tuple(row)`, `row.get(...)`,
+or `"col" in row` directly on a row: on PostgreSQL `row[0]` raises `KeyError` and unpacking or
+`tuple(row)` gives column names instead of values; on SQLite `row.get(...)` raises `AttributeError`
+and `"col" in row` checks values instead of column names.
 
 `db.backend` says which one is in use.
 

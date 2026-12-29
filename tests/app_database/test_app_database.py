@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import concurrent.futures
 import contextlib
 import gc
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -1949,3 +1951,71 @@ def test_a_pool_whose_connections_return_on_close_gets_no_busy_one(url: str) -> 
         with db.transaction() as c:
             assert c.execute("SELECT 1").fetchone() == (1,)
         del stream
+
+
+# Rows
+
+
+@ON_BOTH
+def test_rows_read_by_name_and_dict_on_both_backends(db: AppDatabase, backend: str) -> None:
+    db.migrate([NOTES])
+    with db.transaction() as connection:
+        _add(connection, 1, "hello")
+        row = connection.execute("SELECT id, body FROM app.notes WHERE id = 1").fetchone()
+    assert row is not None
+    assert row["id"] == 1
+    assert row["body"] == "hello"
+    assert dict(row) == {"id": 1, "body": "hello"}
+    first, second = row
+    if backend == "sqlite":
+        assert isinstance(row, sqlite3.Row)
+        assert row[0] == 1
+        assert tuple(row) == (1, "hello")
+        assert (first, second) == (1, "hello")
+        with pytest.raises(AttributeError):
+            row.get("body")
+        assert "body" not in row
+        assert "hello" in row
+    else:
+        assert type(row) is dict
+        with pytest.raises(KeyError):
+            _ = row[0]
+        assert tuple(row) == ("id", "body")
+        assert (first, second) == ("id", "body")
+        assert row.get("body") == "hello"
+        assert "body" in row
+
+
+@ON_BOTH
+def test_app_database_doc_first_example_runs_on_both_backends(
+    backend: str, url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = Path(__file__).resolve().parents[2] / "docs" / "app-database.md"
+    match = re.search(r"```python\n(.*?)\n```", doc.read_text(encoding="utf-8"), re.DOTALL)
+    assert match is not None
+    snippet = match.group(1)
+    assert 'row["state"]' in snippet
+
+    for name in ("CAYU_DATABASE_URL", "CAYU_DATABASE_DIRECT_URL", "CAYU_REQUIRE_POSTGRES"):
+        monkeypatch.delenv(name, raising=False)
+    if backend == "postgres":
+        monkeypatch.setenv("CAYU_DATABASE_URL", url)
+
+    namespace: dict[str, Any] = {"__file__": str(tmp_path / "example.py")}
+    code = compile(snippet, str(doc), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    try:
+        coro = eval(code, namespace)
+        assert coro is not None
+        asyncio.run(coro)
+        db = namespace["db"]
+        open_order = namespace["open_order"]
+        assert db.backend == backend
+        assert namespace["state"] == "open"
+        # Calling open_order again exercises reading row["state"] on an existing row.
+        assert asyncio.run(db.run(open_order)) == "open"
+        with db.transaction() as connection:
+            connection.execute("UPDATE app.orders SET state = 'closed' WHERE id = '42'")
+        assert asyncio.run(db.run(open_order)) == "closed"
+    finally:
+        if isinstance(namespace.get("db"), AppDatabase):
+            namespace["db"].close()
