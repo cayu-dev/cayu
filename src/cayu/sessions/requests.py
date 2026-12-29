@@ -788,6 +788,8 @@ class ResumeRequest(BaseModel):
     _observed_admission: Any = PrivateAttr(default=None)
     # The id of the interaction.started event this resume's admission writes.
     _start_event_id: str | None = PrivateAttr(default=None)
+    # True only for internal takeover resumes carrying a synthetic placeholder message.
+    _synthetic_takeover_input: bool = PrivateAttr(default=False)
 
     @field_validator("failover", mode="before")
     @classmethod
@@ -1503,6 +1505,7 @@ def copy_resume_request(request: ResumeRequest) -> ResumeRequest:
     copied._renews_inherited_deadline = request._renews_inherited_deadline
     copied._observed_admission = request._observed_admission
     copied._start_event_id = request._start_event_id
+    copied._synthetic_takeover_input = request._synthetic_takeover_input
     return copied
 
 

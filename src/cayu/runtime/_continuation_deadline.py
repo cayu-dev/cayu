@@ -46,6 +46,7 @@ from cayu.deadlines import (
     waiting_for_a_person_counts,
 )
 from cayu.events import Event, EventType
+from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime._run_limit_stream import DeadlineOutcomeAdmission
 from cayu.sessions._deadline_replacement import (
     RUN_IN_PROGRESS_STATUSES,
@@ -447,6 +448,17 @@ def _has_pending_pause(checkpoint: dict[str, Any]) -> bool:
     )
 
 
+async def _has_elected_approval_replay(
+    store: SessionStore, session: Session, checkpoint: dict[str, Any]
+) -> bool:
+    if checkpoint.get("pending_user_input") or checkpoint.get(PENDING_WAKE_CHECKPOINT_KEY):
+        return False
+    return (
+        await tool_call_replay.elected_approval_replay_round_id(store, session, checkpoint)
+        is not None
+    )
+
+
 async def require_settled_resume_deadline(
     store: SessionStore, session: Session, checkpoint: dict[str, Any]
 ) -> None:
@@ -735,7 +747,9 @@ async def _plan_resume_deadline(
             checkpoint=checkpoint,
         )
         replace_worker_default = worker_default is not None
-    if _has_pending_pause(checkpoint):
+    if _has_pending_pause(checkpoint) and not await _has_elected_approval_replay(
+        app.session_store, current, checkpoint
+    ):
         return ContinuationDeadlinePlan(
             session=current,
             resume_state=_ResumeDeadlineState.from_session(current, blocked=True),

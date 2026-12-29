@@ -789,6 +789,9 @@ class PendingToolApproval(BaseModel):
     budget_limits: tuple[BudgetLimit, ...] | None = None
     retry_policy: RetryPolicy | None = None
     expires_at: datetime | None = None
+    # Whether an interrupted approved IDEMPOTENT call may be replayed once under its
+    # original idempotency key after its worker dies.
+    replay_after_worker_loss: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     # The gating call's effect and why it was asked, for the person deciding.
     approval_context: ApprovalContext | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -1009,6 +1012,7 @@ class PendingToolApprovalEventView(BaseModel):
     budget_limits: tuple[BudgetLimit, ...] | None = None
     retry_policy: RetryPolicy | None = None
     expires_at: datetime | None = None
+    replay_after_worker_loss: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     approval_context: ApprovalContext | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -1334,6 +1338,7 @@ def copy_pending_tool_approval(approval: PendingToolApproval) -> PendingToolAppr
         ),
         retry_policy=copy_retry_policy(approval.retry_policy) if approval.retry_policy else None,
         expires_at=approval.expires_at,
+        replay_after_worker_loss=approval.replay_after_worker_loss,
         approval_context=approval.approval_context,
     )
 

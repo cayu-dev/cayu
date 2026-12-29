@@ -23,13 +23,16 @@ from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalSt
 from cayu.events import EventType
 from cayu.messages import Message
 from cayu.resource_access import _runtime_owned_store_access
+from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime._abandoned_session_recovery import (
     ABANDONED_EXECUTION_RECOVERED,
     _abandoned_execution,
+    takeover_interrupts,
 )
 from cayu.runtime._failure_ownership import recover_unattended
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
 from cayu.runtime._session_checkpoint_admission import _require_released_predecessor
+from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
 from cayu.sessions._tool_call_proposal_record import session_held_tool_call, session_proposes_call
 from cayu.sessions.authority import SessionRunFenced
@@ -176,7 +179,33 @@ async def _lost_its_owner(app: CayuApp, session: Session) -> bool:
 
     if session.status in {SessionStatus.PENDING, SessionStatus.RUNNING}:
         return True
-    return await recovery_stop_type(app, session) == _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
+    if await recovery_stop_type(app, session) == _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED:
+        return True
+    return await _pending_approval_takeover(app, session)
+
+
+async def _pending_approval_takeover(app: CayuApp, session: Session) -> bool:
+    """Whether a takeover of an opted-in approved call stopped before dispatching its replay."""
+
+    if session.status not in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}:
+        return False
+    checkpoint = await app.session_store.load_checkpoint(session.id)
+    approval = pending_approval_reader.pending_approval_from_checkpoint(checkpoint)
+    if (
+        approval is None
+        or not approval.replay_after_worker_loss
+        or pending_approval_reader.approval_resolution_intent_from_checkpoint(checkpoint) is None
+    ):
+        return False
+    if session.status is SessionStatus.INTERRUPTING:
+        return takeover_interrupts(checkpoint)
+    async with _runtime_owned_store_access():
+        return (
+            await tool_call_replay.elected_approval_replay_round_id(
+                app.session_store, session, checkpoint
+            )
+            is not None
+        )
 
 
 async def recovery_stop_type(app: CayuApp, session: Session) -> str | None:
@@ -225,6 +254,7 @@ async def _take_over(app: CayuApp, session: Session, fields: Mapping[str, Any]) 
             expected_session_instance_id=session.instance_id,
             **{name: value for name, value in fields.items() if name in ResumeRequest.model_fields},
         )
+        request._synthetic_takeover_input = True
         async with aclosing(app.resume(request)) as stream:
             async for _ in stream:
                 pass

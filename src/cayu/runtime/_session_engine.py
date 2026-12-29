@@ -79,6 +79,7 @@ from cayu.runtime import (
     _session_operation_state,
     _transcript,
 )
+from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime._assistant_model_publication import AssistantModelPublication
 from cayu.runtime._compaction.explicit import SessionCompaction
 from cayu.runtime._durable_tool_round import DeferredInteractionInput, DurableToolRound
@@ -173,7 +174,6 @@ from cayu.runtime._transcript_view import (
     model_transcript_view,
     remap_model_positions_in_checkpoint,
 )
-from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions.recovery import SessionExecutionInProgress
@@ -411,7 +411,6 @@ from cayu.runtime._run_limit_accounting import (
 from cayu.runtime._run_limit_stream import admitted_continuation_deadline_outcome
 from cayu.runtime._run_limits import (
     BudgetStepReservation,
-    LimitEvaluation,
     RunLimitController,
     RunLimitGate,
     SessionUsageTracker,
@@ -4224,13 +4223,12 @@ class SessionEngine(BeforeStopPolicies):
                     f"Session has an active durable operation: {active_operation_id}"
                 )
             _prompt_transition._give_up_prepared_prompt_transition_intents(updated_checkpoint)
-            if (
-                pending_approval_reader.pending_approval_from_checkpoint(
-                    updated_checkpoint,
-                    redactor=self._secret_redactor,
-                    consume_on_rejection=True,
-                )
-                is not None
+            if not tool_call_replay.may_resume_pending_approval(
+                updated_checkpoint,
+                session=current_session,
+                redactor=self._secret_redactor,
+                elected_round_id=elected_approval_replay_round_id,
+                target_changed=target_changed,
             ):
                 raise SessionApprovalCheckpointPending(
                     "Session has a pending tool approval. Resolve it with "
@@ -4385,6 +4383,9 @@ class SessionEngine(BeforeStopPolicies):
             yield replay
             return
         checkpoint = await reconcile_prompts(checkpoint, persist=False)
+        elected_approval_replay_round_id = await tool_call_replay.elected_approval_replay_round_id(
+            self.session_store, loaded_session, checkpoint, redactor=self._secret_redactor
+        )
         validate_resumable_checkpoint(loaded_session, checkpoint)
         await _session_checkpoint_admission._require_predecessor_let_go(
             self, loaded_session, checkpoint, expected_run_epoch=request.expected_run_epoch
@@ -5112,13 +5113,18 @@ class SessionEngine(BeforeStopPolicies):
             and targeted_tool_projection is TargetedToolProjectionKind.OPENAI_ADDITIONAL_TOOLS
             else None
         )
+        effective_request_messages = (
+            []
+            if request._synthetic_takeover_input and elected_approval_replay_round_id is not None
+            else request.messages
+        )
         interaction_source_messages = [
             *(
                 existing_deferred_input.source_messages
                 if existing_deferred_input is not None
                 else []
             ),
-            *request.messages,
+            *effective_request_messages,
             *(() if targeted_projection_marker is None else (targeted_projection_marker,)),
         ]
         invocation_profile = (
@@ -5721,7 +5727,7 @@ class SessionEngine(BeforeStopPolicies):
                 messages_to_append=(
                     interaction_source_messages
                     if continuing_recovery_boundary
-                    else request.messages
+                    else effective_request_messages
                 ),
                 max_steps=request.max_steps,
                 limits=request.limits,
@@ -5747,7 +5753,7 @@ class SessionEngine(BeforeStopPolicies):
                 start_event_type=EventType.SESSION_RESUMED,
                 start_event_payload={
                     "agent_name": registered_agent.spec.name,
-                    "appended_messages": len(request.messages),
+                    "appended_messages": len(effective_request_messages),
                     **(
                         {
                             SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY: (
@@ -7542,120 +7548,109 @@ class SessionEngine(BeforeStopPolicies):
                     run_limit_accounting,
                     budget_limits=budget_limits,
                 )
-            # Recovery may rebind `session` below; the tool-round runner builds its
-            # own gate afterwards, so this one serves only replay admission and is
-            # built only when a replay asks for admission.
             replay_gate_session = outcome_state.session
-            replay_limit_gate: RunLimitGate | None = None
-            replay_limit_evaluations: list[LimitEvaluation] = []
-
-            async def admit_replay(identity: ModelAttemptIdentity) -> bool:
-                # Replay retains the logical call identity already counted by its
-                # start event, but still obeys current run/session and budget limits,
-                # through the same gate as ordinary tool admission.
-                nonlocal replay_limit_gate
-                if replay_limit_gate is None:
-                    replay_limit_gate = RunLimitGate(
-                        self._run_limit_controller,
-                        session=replay_gate_session,
-                        agent_name=registered_agent.spec.name,
-                        environment_name=environment_name,
-                        limits=limits,
-                        budget_limits=budget_limits,
-                        run_started_at=run_started_at,
-                        run_baseline=run_baseline,
-                        budget_baseline_events=baseline_events,
-                        budget_notify_events=request_budget_notify_events,
-                        run_budget_authorities=run_budget_authorities,
-                        pricing_provider_name=(
-                            registered_provider.provider.billing_provider_name
-                            or registered_provider.name
-                        ),
-                        execution_profile_fingerprint=(
-                            None if execution_profile is None else execution_profile.fingerprint
-                        ),
-                    )
-                evaluation = await replay_limit_gate.evaluate_limits(execution_identity=identity)
-                replay_limit_evaluations.append(evaluation)
-                return evaluation.decision is None
-
-            async for event in self._pending_tool_round_recovery.recover_pending_tool_round(
-                session=outcome_state.session,
-                invocation_context=invocation_context,
-                registered_agent=registered_agent,
-                registered_environment=registered_environment,
-                messages=messages,
-                execution_profile=execution_profile,
-                tail_message_count=recovery_tail_message_count,
-                admit_replay=admit_replay,
-                finish_up=finish_decision is not None,
-                expected_transcript_cursor=recovery_expected_transcript_cursor,
-                projection_cursor=model_projection_cursor,
-            ):
-                if event.type in {
-                    EventType.STRUCTURED_OUTPUT_VALIDATED,
-                    EventType.STRUCTURED_OUTPUT_FAILED,
-                }:
-                    recovered_structured_outcome = event
-                elif event.type == EventType.STRUCTURED_OUTPUT_RETRY:
-                    recovered_structured_retry = True
-                yield event
-            if recovered_structured_retry:
-                if (
-                    recovered_structured_outcome is None
-                    or recovered_structured_outcome.type != EventType.STRUCTURED_OUTPUT_FAILED
-                ):
-                    raise RuntimeError("Recovered structured-output retry has no failed outcome.")
-                recovered_attempt = recovered_structured_outcome.payload.get("attempt")
-                if type(recovered_attempt) is not int:
-                    raise RuntimeError("Recovered structured-output retry has no valid attempt.")
-                structured_output_retries = max(
-                    structured_output_retries,
-                    recovered_attempt,
+            admit_replay, replay_limit_evaluations = tool_call_replay.make_replay_admitter(
+                lambda: RunLimitGate(
+                    self._run_limit_controller,
+                    session=replay_gate_session,
+                    agent_name=registered_agent.spec.name,
+                    environment_name=environment_name,
+                    limits=limits,
+                    budget_limits=budget_limits,
+                    run_started_at=run_started_at,
+                    run_baseline=run_baseline,
+                    budget_baseline_events=baseline_events,
+                    budget_notify_events=request_budget_notify_events,
+                    run_budget_authorities=run_budget_authorities,
+                    pricing_provider_name=(
+                        registered_provider.provider.billing_provider_name
+                        or registered_provider.name
+                    ),
+                    execution_profile_fingerprint=(
+                        None if execution_profile is None else execution_profile.fingerprint
+                    ),
                 )
-            elif (
-                recovered_structured_outcome is not None
-                and recovered_structured_outcome.type == EventType.STRUCTURED_OUTPUT_FAILED
-                and finish_decision is None
-            ):
-                recovered_attempt = recovered_structured_outcome.payload.get("attempt")
-                if (
-                    structured_output is not None
-                    and type(recovered_attempt) is int
-                    and recovered_attempt <= structured_output.max_retries
-                ):
-                    # Attempts were left, so the recorded verdict was one a repair can't fix.
-                    raise StructuredOutputCheckError(
-                        recovered_structured_outcome.payload["errors"][0]["message"]
-                    )
-                raise RuntimeError(
-                    f"Structured output validation failed after {recovered_attempt} attempt(s)."
-                )
-            # Typed backstop for a missed entrance: every entry point already
-            # preflights this before touching persisted state. Here the session
-            # is running, so a raise fails it cleanly instead of preventing it.
-            self._structured_output_checks.require(structured_output)
-            _require_native_structured_output_support(
-                structured_output, registered_provider=registered_provider
             )
-            task_start_event = await self._session_outcomes.start_linked_task_if_needed(
-                outcome_context(),
-            )
-            if task_start_event is not None:
-                yield task_start_event
-            if messages_deferred:
-                await materialize_deferred_messages()
-            elif not messages_already_persisted:
-                await self.session_store.append_transcript_messages(
-                    outcome_state.session.id,
-                    messages_to_append,
+
+            approval_pause_exc: ToolApprovalRequired | None = None
+            try:
+                async for event in self._pending_tool_round_recovery.recover_pending_tool_round(
+                    session=outcome_state.session,
+                    invocation_context=invocation_context,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    messages=messages,
+                    execution_profile=execution_profile,
+                    tail_message_count=recovery_tail_message_count,
+                    admit_replay=admit_replay,
+                    finish_up=finish_decision is not None,
+                    expected_transcript_cursor=recovery_expected_transcript_cursor,
+                    projection_cursor=model_projection_cursor,
+                ):
+                    if event.type in {
+                        EventType.STRUCTURED_OUTPUT_VALIDATED,
+                        EventType.STRUCTURED_OUTPUT_FAILED,
+                    }:
+                        recovered_structured_outcome = event
+                    elif event.type == EventType.STRUCTURED_OUTPUT_RETRY:
+                        recovered_structured_retry = True
+                    yield event
+            except ToolApprovalRequired as exc:
+                approval_pause_exc = exc
+            if approval_pause_exc is None:
+                if recovered_structured_retry:
+                    if (
+                        recovered_structured_outcome is None
+                        or recovered_structured_outcome.type != EventType.STRUCTURED_OUTPUT_FAILED
+                    ):
+                        raise RuntimeError(
+                            "Recovered structured-output retry has no failed outcome."
+                        )
+                    recovered_attempt = recovered_structured_outcome.payload.get("attempt")
+                    if type(recovered_attempt) is not int:
+                        raise RuntimeError(
+                            "Recovered structured-output retry has no valid attempt."
+                        )
+                    structured_output_retries = max(structured_output_retries, recovered_attempt)
+                elif (
+                    recovered_structured_outcome is not None
+                    and recovered_structured_outcome.type == EventType.STRUCTURED_OUTPUT_FAILED
+                    and finish_decision is None
+                ):
+                    recovered_attempt = recovered_structured_outcome.payload.get("attempt")
+                    if (
+                        structured_output is not None
+                        and type(recovered_attempt) is int
+                        and recovered_attempt <= structured_output.max_retries
+                    ):
+                        # Attempts were left, so the recorded verdict was one a repair can't fix.
+                        raise StructuredOutputCheckError(
+                            recovered_structured_outcome.payload["errors"][0]["message"]
+                        )
+                    raise RuntimeError(
+                        f"Structured output validation failed after {recovered_attempt} attempt(s)."
+                    )
+                self._structured_output_checks.require(structured_output)
+                _require_native_structured_output_support(
+                    structured_output, registered_provider=registered_provider
                 )
-            if (
-                active_run is not None
-                and recovered_structured_outcome is not None
-                and recovered_structured_outcome.type is EventType.STRUCTURED_OUTPUT_VALIDATED
-            ):
-                active_run.structured_output_pending = False
+                task_start_event = await self._session_outcomes.start_linked_task_if_needed(
+                    outcome_context()
+                )
+                if task_start_event is not None:
+                    yield task_start_event
+                if messages_deferred:
+                    await materialize_deferred_messages()
+                elif not messages_already_persisted:
+                    await self.session_store.append_transcript_messages(
+                        outcome_state.session.id, messages_to_append
+                    )
+                if (
+                    active_run is not None
+                    and recovered_structured_outcome is not None
+                    and recovered_structured_outcome.type is EventType.STRUCTURED_OUTPUT_VALIDATED
+                ):
+                    active_run.structured_output_pending = False
             for evaluation in replay_limit_evaluations:
                 async for event in self._session_finalization.apply_limit_evaluation(
                     evaluation=evaluation,
@@ -7674,6 +7669,8 @@ class SessionEngine(BeforeStopPolicies):
                     yield event
                 if evaluation.decision is not None:
                     return
+            if approval_pause_exc is not None:
+                raise approval_pause_exc
             tool_completion_result = (
                 await recorded_tool_completion_result(
                     self.session_store,

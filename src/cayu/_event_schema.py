@@ -884,6 +884,7 @@ _PENDING_APPROVAL_FIELD_NAMES = frozenset(
         "model_step_id",
         "publish_arguments",
         "reason",
+        "replay_after_worker_loss",
         "retry_policy",
         "secret_resolution_scope",
         "structured_output",

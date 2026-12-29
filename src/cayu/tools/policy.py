@@ -8,7 +8,15 @@ from math import isfinite
 from types import MappingProxyType
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 from cayu._command_diagnostics import CommandDenialCode
 from cayu._validation import (
@@ -129,6 +137,11 @@ class ToolPolicyResult(BaseModel):
     deterministically denies the round. ``None`` means the approval never
     expires. A call decided as ``HOLD`` waits in a session of its own, where this policy is
     asked again: what it returns there bounds that wait.
+
+    ``replay_after_worker_loss`` is accepted only when ``decision`` is
+    ``REQUIRE_APPROVAL``. When ``True``, a takeover after worker loss may replay an
+    interrupted approved call of an ``IDEMPOTENT`` tool once under its original
+    idempotency key if the approval still holds and current policy does not deny it.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -142,9 +155,22 @@ class ToolPolicyResult(BaseModel):
         exclude_if=lambda value: value is None,
     )
     approval_expires_in_seconds: float | None = None
+    replay_after_worker_loss: StrictBool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+    )
     # What the runtime found the call's tool will run (``Tool.planned_runs``). A policy can't
     # set it: only the runtime reads and writes it, on a result it made.
     _planned_runs: tuple[Any, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="after")
+    def validate_replay_after_worker_loss(self) -> ToolPolicyResult:
+        if (
+            self.replay_after_worker_loss
+            and self.decision is not ToolPolicyDecision.REQUIRE_APPROVAL
+        ):
+            raise ValueError("replay_after_worker_loss requires decision REQUIRE_APPROVAL.")
+        return self
 
     @field_validator("reason")
     @classmethod
@@ -389,7 +415,8 @@ class AlwaysRequireApprovalToolPolicy(ToolPolicy):
     pending approval stays resolvable before it deterministically denies.
     ``approval_gate`` names the class of decision in the result metadata
     (``cayu:approval_gate``), which authorization grants and mandatory controls
-    match on.
+    match on. ``replay_after_worker_loss`` opts approved ``IDEMPOTENT`` calls into
+    one automatic replay under their original idempotency key after worker loss.
     """
 
     def __init__(
@@ -398,6 +425,7 @@ class AlwaysRequireApprovalToolPolicy(ToolPolicy):
         tools: Iterable[str] | None = None,
         expires_in_seconds: float | None = None,
         approval_gate: str | None = None,
+        replay_after_worker_loss: bool = False,
     ) -> None:
         self.tools = _copy_tool_name_set(tools, "tools") if tools is not None else None
         self.approval_gate = (
@@ -405,10 +433,13 @@ class AlwaysRequireApprovalToolPolicy(ToolPolicy):
             if approval_gate is None
             else require_clean_nonblank(approval_gate, "approval_gate")
         )
-        self.expires_in_seconds = ToolPolicyResult(
+        validated = ToolPolicyResult(
             decision=ToolPolicyDecision.REQUIRE_APPROVAL,
             approval_expires_in_seconds=expires_in_seconds,
-        ).approval_expires_in_seconds
+            replay_after_worker_loss=replay_after_worker_loss,
+        )
+        self.expires_in_seconds = validated.approval_expires_in_seconds
+        self.replay_after_worker_loss = validated.replay_after_worker_loss
 
     def _execution_profile_material(self) -> dict[str, object]:
         material: dict[str, object] = {
@@ -418,6 +449,8 @@ class AlwaysRequireApprovalToolPolicy(ToolPolicy):
         # Omitted when unset so existing profiles keep their fingerprints.
         if self.approval_gate is not None:
             material["approval_gate"] = self.approval_gate
+        if self.replay_after_worker_loss:
+            material["replay_after_worker_loss"] = True
         return material
 
     async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
@@ -431,6 +464,7 @@ class AlwaysRequireApprovalToolPolicy(ToolPolicy):
                     else {APPROVAL_GATE_METADATA_KEY: self.approval_gate}
                 ),
                 approval_expires_in_seconds=self.expires_in_seconds,
+                replay_after_worker_loss=self.replay_after_worker_loss,
             )
         return ToolPolicyResult(decision=ToolPolicyDecision.ALLOW)
 

@@ -6474,6 +6474,20 @@ class IncompleteSessionRecovery:
                 )
                 if pending_child_ids:
                     actions.append(IncompleteSessionRecoveryAction.PENDING_SUBAGENT)
+            elif pending_tool_round is not None:
+                await self._pending_tool_round_recovery.elect_approved_tool_call_replay(
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    pending_round=pending_tool_round,
+                    pending_approval=pending_approval,
+                    checkpoint=checkpoint,
+                    execution_profile=(
+                        None
+                        if execution_profile_snapshot is None
+                        else execution_profile_snapshot.profile
+                    ),
+                )
             if session.status == SessionStatus.FAILED:
                 interrupt_payload = {
                     "model_step_id": pending_approval.model_step_id,

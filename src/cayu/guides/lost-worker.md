@@ -574,8 +574,14 @@ the other system. The status tells the rest:
 - `unsettled`: the worker died in the tool, so it may have acted. An `EXTERNAL` tool is
   never sent again. If it has a reconciler, `app.reconcile_tool_effect(...)` looks the
   effect up and settles the call (`cayu guide tool-effects#register-a-reconciler`); then
-  ask again. A call that a person approved isn't sent again either, whatever its effect:
-  look the effect up and record it with `app.recover_tool_approval(...)`.
+  ask again. By default, a call that a person approved isn't sent again either, whatever
+  its effect: look the effect up and record it with `app.recover_tool_approval(...)`.
+  When the tool policy opted in with `replay_after_worker_loss=True` (for example on
+  `AlwaysRequireApprovalToolPolicy`) for an `IDEMPOTENT` tool, a takeover replays the
+  approved call once with the approved arguments and its original `ctx.idempotency_key`
+  if the approval still holds and current policy doesn't deny it; a crash during that
+  replay, an expired approval, a changed execution profile or an `EXTERNAL` tool still
+  reads `unsettled`.
 - `failed`, `blocked` or `denied`: final for this id. A failure can come after the effect,
   so check before you try under a new id, which also has a new idempotency key.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from types import MappingProxyType
@@ -16,7 +16,9 @@ from cayu._validation import (
     copy_json_value,
 )
 from cayu.approvals.tools import (
+    PendingToolApproval,
     PendingToolCallApproval,
+    ToolApprovalDecision,
     ToolPolicyEvidence,
 )
 from cayu.approvals.user_input import (
@@ -41,6 +43,7 @@ from cayu.execution_units import (
     copy_tool_round_identity,
 )
 from cayu.messages import Message
+from cayu.runtime import _approval_publication as approval_publication
 from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _environment_operation_boundary as environment_operation_boundary
 from cayu.runtime import _invocation_secrets as invocation_secrets
@@ -146,7 +149,10 @@ from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions import _staged_tool_terminal_reader as staged_terminal_reader
-from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
+from cayu.sessions._checkpoint_mutations import (
+    SessionRuntimePublicationConflict,
+    runtime_publication_checkpoint_value_digest,
+)
 from cayu.sessions._foreground_child_checkpoint import (
     FOREGROUND_CHILD_WAIT_KEY,
     foreground_child_state_from_checkpoint,
@@ -1546,6 +1552,33 @@ class PendingToolRoundRecovery:
                     "Policy-planned REQUIRE_APPROVAL round has no matching pending approval."
                 )
             else:
+                if (
+                    not incomplete_recovery_claimed
+                    and session.status is SessionStatus.RUNNING
+                    and invocation_context is not None
+                    and admit_replay is not None
+                ):
+                    record = await tool_call_replay.load_record(
+                        self._session_store, session, pending_round.tool_round_id
+                    )
+                    if record is not None and record[0] == "elected":
+                        async for event in self._recover_elected_approval_replay(
+                            session=session,
+                            invocation_context=invocation_context,
+                            registered_agent=registered_agent,
+                            registered_environment=registered_environment,
+                            environment_name=environment_name,
+                            pending_round=pending_round,
+                            pending_approval=paired_approval,
+                            checkpoint=current_checkpoint,
+                            messages=messages,
+                            expected_transcript_cursor=expected_transcript_cursor,
+                            projection_cursor=projection_cursor,
+                            admit_replay=admit_replay,
+                            record=record,
+                        ):
+                            yield event
+                        return
                 raise RuntimeError(
                     "Pending tool approval must be resolved before recovering its tool round."
                 )
@@ -2031,6 +2064,685 @@ class PendingToolRoundRecovery:
                 await tool_call_replay.begin_dispatch(
                     self._session_store, session, pending_round.tool_round_id, call_ids
                 )
+        finally:
+            round_owner.finish_dispatch()
+            round_owner.finish_continuation_timing()
+
+    def _stored_approval_request_metadata(
+        self,
+        *,
+        session: Session,
+        checkpoint: dict[str, Any] | None,
+        pending_approval: PendingToolApproval,
+    ) -> dict[str, Any] | None:
+        """Recover the approved dispatch's ``ToolApprovalRequest.metadata``, or None if unavailable."""
+
+        from pydantic import ValidationError
+
+        from cayu.approvals.tools import ToolApprovalFinishRefused
+        from cayu.runtime._stored_approval import StoredApproval
+
+        try:
+            stored = StoredApproval.read(
+                checkpoint,
+                session_id=session.id,
+                approval_id=pending_approval.approval_id,
+                redactor=self._secret_redactor,
+            )
+        except (ToolApprovalFinishRefused, ValidationError, RuntimeError):
+            return None
+        if stored is None or stored._record.holds_secret:
+            return None
+        metadata = stored._record.request.get("metadata")
+        if type(metadata) is not dict:
+            return None
+        return copy_json_value(metadata, "request_metadata")
+
+    async def _approved_replay_plan(
+        self,
+        *,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        pending_round: pending_rounds.PendingToolRound,
+        pending_approval: PendingToolApproval,
+        checkpoint: dict[str, Any] | None,
+        resolution_intent: pending_approval_reader.ApprovalResolutionIntent | None,
+        execution_profile_fingerprint: str | None,
+        lifecycle_events: Sequence[Event],
+        recorded_outcomes: Mapping[str, runtime_records.ToolCallOutcome | None],
+        effective_started_ids: set[str],
+    ) -> tuple[str, ...] | None:
+        """Return calls to replay, ``()`` for closure-only, or ``None`` when ineligible."""
+
+        staged_ids = {
+            staged.tool_call_id
+            for staged in staged_terminal_reader.staged_terminal_records(pending_round)
+        }
+        answered_by_runtime = simulated_in(session, registered_agent)
+        if any(
+            answered_by_runtime(call)
+            and recorded_outcomes.get(call.tool_call_id) is None
+            and call.tool_call_id not in staged_ids
+            for call in pending_round.tool_calls
+        ):
+            # Refuse election when an unexecuted simulated sibling would fail
+            # dynamic continuation publication after dispatching real calls.
+            return None
+        unfinished_ids = {
+            call.tool_call_id
+            for call in pending_round.tool_calls
+            if recorded_outcomes.get(call.tool_call_id) is None
+            and call.tool_call_id not in staged_ids
+        }
+        publication = pending_round.assistant_publication
+        secret_scope = invocation_secrets.continuation_secret_resolution_scope(
+            "unknown" if publication is None else publication.secret_resolution_scope,
+            registered_environment,
+        )
+        if not unfinished_ids:
+            if (
+                not pending_approval.replay_after_worker_loss
+                or secret_scope != "static"
+                or pending_round.environment_name is not None
+                or pending_round.task_id is not None
+                or publication is None
+                or publication.state == "blocked"
+                or not pending_approval_reader.pending_approval_scope_matches_round(
+                    pending_approval, pending_round
+                )
+                or resolution_intent is None
+                or resolution_intent.decision is not ToolApprovalDecision.APPROVE
+                or pending_approval.execution_profile_fingerprint is None
+                or execution_profile_fingerprint is None
+                or pending_approval.execution_profile_fingerprint != execution_profile_fingerprint
+            ):
+                return None
+            try:
+                approval_support.require_resolution_intent_matches_approval(
+                    resolution_intent, approval=pending_approval
+                )
+            except RuntimeError:
+                return None
+            all_events = await self._session_store.load_events(session.id)
+            history = approval_support.approval_resolution_history(
+                events=all_events, approval=pending_approval
+            )
+            if history.has_denied_result or not history.has_approved_call:
+                return None
+            return ()
+        if (
+            self._stored_approval_request_metadata(
+                session=session,
+                checkpoint=checkpoint,
+                pending_approval=pending_approval,
+            )
+            is None
+        ):
+            return None
+        call_ids = tool_call_replay.replayable_calls(
+            pending_round=pending_round,
+            registered_agent=registered_agent,
+            secret_resolution_scope=secret_scope,
+            unfinished_call_ids=unfinished_ids,
+            started_call_ids=effective_started_ids,
+            pending_approval=pending_approval,
+            resolution_intent=resolution_intent,
+            now=self._clock(),
+            execution_profile_fingerprint=execution_profile_fingerprint,
+        )
+        if not call_ids:
+            return None
+        identities = tool_call_replay.started_dispatch_identities(
+            lifecycle_events,
+            session_id=session.id,
+            tool_round_id=pending_round.tool_round_id,
+            call_ids=call_ids,
+        )
+        if identities is None or any(
+            approval_id != pending_approval.approval_id or input_id is not None
+            for approval_id, input_id in identities.values()
+        ):
+            return None
+        all_events = await self._session_store.load_events(session.id)
+        history = approval_support.approval_resolution_history(
+            events=all_events, approval=pending_approval
+        )
+        if history.has_denied_result or not history.has_approved_call:
+            return None
+        return call_ids
+
+    async def elect_approved_tool_call_replay(
+        self,
+        *,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        pending_round: pending_rounds.PendingToolRound,
+        pending_approval: PendingToolApproval,
+        checkpoint: dict[str, Any] | None,
+        execution_profile: ExecutionProfileIdentity | None,
+    ) -> bool:
+        """Elect an opted-in approved ``IDEMPOTENT`` call for one replay after takeover."""
+
+        from cayu.runtime._abandoned_session_recovery import abandoned_running_execution
+        from cayu.runtime._runtime_upgrade import invocation_runtime_changed
+
+        if (
+            not self._session_control.execution_presence.config.replay_interrupted_tool_calls
+            or not pending_approval.replay_after_worker_loss
+            or execution_profile is None
+            or not abandoned_running_execution(session)
+            or await invocation_runtime_changed(self._session_store, session)
+        ):
+            return False
+        resolution_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
+            checkpoint, redactor=self._secret_redactor
+        )
+        if (
+            resolution_intent is None
+            or resolution_intent.decision is not ToolApprovalDecision.APPROVE
+        ):
+            return False
+        (
+            lifecycle_events,
+            recorded_outcomes,
+            effective_started_ids,
+        ) = await self._recorded_tool_round_evidence(
+            session=session,
+            pending_round=pending_round,
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+        )
+        call_ids = await self._approved_replay_plan(
+            session=session,
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+            pending_round=pending_round,
+            pending_approval=pending_approval,
+            checkpoint=checkpoint,
+            resolution_intent=resolution_intent,
+            execution_profile_fingerprint=execution_profile.fingerprint,
+            lifecycle_events=lifecycle_events,
+            recorded_outcomes=recorded_outcomes,
+            effective_started_ids=effective_started_ids,
+        )
+        if call_ids is None:
+            return False
+        record = await tool_call_replay.load_record(
+            self._session_store, session, pending_round.tool_round_id
+        )
+        if record is not None and record[0] == "dispatched":
+            return False
+        if record is None:
+            await tool_call_replay.elect(
+                self._session_store, session, pending_round.tool_round_id, call_ids
+            )
+        return True
+
+    async def _recover_elected_approval_replay(
+        self,
+        *,
+        session: Session,
+        invocation_context: InvocationContext,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment | None,
+        environment_name: str | None,
+        pending_round: pending_rounds.PendingToolRound,
+        pending_approval: PendingToolApproval,
+        checkpoint: dict[str, Any] | None,
+        messages: list[Message],
+        expected_transcript_cursor: int,
+        projection_cursor: int,
+        admit_replay: Callable[[ModelAttemptIdentity], Awaitable[bool]],
+        record: tuple[str, tuple[str, ...]],
+    ) -> AsyncGenerator[Event, None]:
+        """Replay an elected approved ``IDEMPOTENT`` call once and close its approval."""
+
+        from cayu.runtime._recovery_admission import _completed_tool_round_model_step
+        from cayu.runtime._stored_approval import closed_with_grant
+        from cayu.sessions._foreground_child_checkpoint import (
+            FOREGROUND_CHILD_POST_ACTION_CONTINUATION_KEY,
+            post_action_continuation_for_close,
+        )
+
+        identity = pending_rounds.pending_tool_round_identity(pending_round)
+        resolution_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
+            checkpoint, redactor=self._secret_redactor
+        )
+        (
+            lifecycle_events,
+            recorded_outcomes,
+            effective_started_ids,
+        ) = await self._recorded_tool_round_evidence(
+            session=session,
+            pending_round=pending_round,
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+        )
+        staged_ids = {
+            staged.tool_call_id
+            for staged in staged_terminal_reader.staged_terminal_records(pending_round)
+        }
+        answered_by_runtime = simulated_in(session, registered_agent)
+        unsettled_simulated = any(
+            answered_by_runtime(call)
+            and recorded_outcomes.get(call.tool_call_id) is None
+            and call.tool_call_id not in staged_ids
+            for call in pending_round.tool_calls
+        )
+        unfinished_ids = {
+            call.tool_call_id
+            for call in pending_round.tool_calls
+            if recorded_outcomes.get(call.tool_call_id) is None
+            and call.tool_call_id not in staged_ids
+        }
+
+        async def refuse_replay() -> None:
+            await tool_call_replay.begin_dispatch(
+                self._session_store, session, pending_round.tool_round_id, record[1]
+            )
+            raise ToolApprovalRequired(pending_approval)
+
+        if (
+            unsettled_simulated
+            or resolution_intent is None
+            or resolution_intent.decision is not ToolApprovalDecision.APPROVE
+        ):
+            await refuse_replay()
+            return
+        try:
+            approval_support.require_resolution_intent_matches_approval(
+                resolution_intent, approval=pending_approval
+            )
+        except RuntimeError:
+            await refuse_replay()
+            return
+
+        pending_by_id = {call.tool_call_id: call for call in pending_round.tool_calls}
+        round_tool_calls = [
+            approval_support.tool_call_request_from_pending(call)
+            for call in pending_round.tool_calls
+        ]
+        approved_arguments_by_id = {
+            call.id: approved
+            for call in round_tool_calls
+            if (
+                approved := approval_support.approved_arguments_for_call(resolution_intent, call.id)
+            )
+            is not None
+        }
+        resolution_metadata = self._stored_approval_request_metadata(
+            session=session,
+            checkpoint=checkpoint,
+            pending_approval=pending_approval,
+        )
+        call_ids_to_dispatch: tuple[str, ...] = ()
+        if not unfinished_ids:
+            planned_calls = await self._approved_replay_plan(
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                pending_round=pending_round,
+                pending_approval=pending_approval,
+                checkpoint=checkpoint,
+                resolution_intent=resolution_intent,
+                execution_profile_fingerprint=invocation_context.profile.fingerprint,
+                lifecycle_events=lifecycle_events,
+                recorded_outcomes=recorded_outcomes,
+                effective_started_ids=effective_started_ids,
+            )
+            if planned_calls != ():
+                await refuse_replay()
+                return
+        else:
+            if (
+                not self._session_control.execution_presence.config.replay_interrupted_tool_calls
+                or resolution_metadata is None
+            ):
+                await refuse_replay()
+                return
+            planned_calls = await self._approved_replay_plan(
+                session=session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                pending_round=pending_round,
+                pending_approval=pending_approval,
+                checkpoint=checkpoint,
+                resolution_intent=resolution_intent,
+                execution_profile_fingerprint=invocation_context.profile.fingerprint,
+                lifecycle_events=lifecycle_events,
+                recorded_outcomes=recorded_outcomes,
+                effective_started_ids=effective_started_ids,
+            )
+            if not planned_calls or record[1] != planned_calls:
+                await refuse_replay()
+                return
+            call_ids_to_dispatch = planned_calls
+            await self._session_control.raise_if_interrupted(session.id)
+            if not await admit_replay(
+                ModelAttemptIdentity(
+                    model_step_id=identity.model_step_id,
+                    model_attempt_id=identity.model_attempt_id,
+                )
+            ):
+                await refuse_replay()
+                return
+            all_events = await self._session_store.load_events(session.id)
+            requested_at = next(
+                (
+                    event.timestamp
+                    for event in all_events
+                    if event.type == EventType.TOOL_CALL_APPROVAL_REQUESTED
+                    and event.payload.get("approval_id") == pending_approval.approval_id
+                ),
+                None,
+            )
+            taint_labels = stored_taint_labels(registered_agent, pending_round.tool_calls)
+            for call_id in call_ids_to_dispatch:
+                await self._session_control.raise_if_interrupted(session.id)
+                approved_args = approved_arguments_by_id.get(call_id)
+                policy_call = approval_support.tool_call_request_from_pending(
+                    pending_by_id[call_id], arguments=approved_args
+                )
+                decision = await self._tool_invocation.admission.authorize(
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    tool_call=policy_call,
+                    request_metadata=pending_round.request_metadata,
+                    taint_labels=taint_labels[call_id],
+                    tool_round_id=pending_round.tool_round_id,
+                    recorded_scope=pending_approval,
+                    dry_run=True,
+                    reauthorization=True,
+                    approved_arguments=approved_args is not None,
+                )
+                await self._session_control.raise_if_interrupted(session.id)
+                now = self._clock()
+                window = decision.approval_expires_in_seconds
+                window_valid = window is None or (
+                    requested_at is not None and requested_at + timedelta(seconds=window) > now
+                )
+                allowed = decision.decision is ToolPolicyDecision.ALLOW or (
+                    decision.decision is ToolPolicyDecision.REQUIRE_APPROVAL
+                    and decision.replay_after_worker_loss
+                    and not approval_support.pending_approval_expired(pending_approval, now)
+                    and window_valid
+                    and pending_approval.execution_profile_fingerprint
+                    == invocation_context.profile.fingerprint
+                )
+                if not allowed:
+                    await refuse_replay()
+                    return
+
+        round_owner = DurableToolRound.for_continuation(
+            session=session,
+            tool_round_identity=identity,
+            session_store=self._session_store,
+            event_writer=self._event_writer,
+            registered_agent=registered_agent,
+            registered_environment=registered_environment,
+            environment_name=environment_name,
+            tool_calls=round_tool_calls,
+            task_id=pending_round.task_id,
+            execution_profile=invocation_context.profile,
+            invocation_context=invocation_context,
+            redactor=_redactor_for_tool_calls(
+                self._secret_redactor,
+                registered_agent=registered_agent,
+                tool_calls=round_tool_calls,
+            ),
+            tool_exposure=pending_round.tool_exposure,
+            publication_governor=self._tool_invocation.terminals.governor,
+            clock=self._clock,
+            emit_result=self._tool_invocation.terminals.publish_result,
+            emit_terminal=self._tool_invocation.terminals.emit_staged,
+            defer_terminals=True,
+            terminal_payload_limits=await _tool_terminal_payload_limits(
+                registered_agent,
+                round_tool_calls,
+                publication_governor=self._tool_invocation.terminals.governor,
+                runtime_hooks=invocation_context.runtime_hooks,
+                approved_arguments=approved_arguments_by_id,
+            ),
+            pause_authority={"approval_id": pending_approval.approval_id},
+            idempotency_options={"approval_id": pending_approval.approval_id},
+            answer_simulated_call=self._tool_invocation.answer_simulated_call,
+        )
+        invoked_ids: set[str] = set()
+        taint_labels = stored_taint_labels(registered_agent, pending_round.tool_calls)
+
+        async def stage_replayed(
+            event: Event,
+            outcome: runtime_records.ToolCallOutcome,
+            allow_modification: bool,
+            publish_before_hooks: bool,
+            snapshot: invocation_secrets.InvocationPublicationSnapshot,
+        ) -> Event:
+            if event.payload.get("tool_call_id") in invoked_ids:
+                event = event.model_copy(
+                    update={"payload": {**event.payload, "replayed_after_recovery": True}}
+                )
+            return await round_owner.stage_terminal(
+                event, outcome, allow_modification, publish_before_hooks, snapshot
+            )
+
+        published_ids = {
+            call_id
+            for event in lifecycle_events
+            if event.type in tool_round_recovery._TOOL_ROUND_TERMINAL_EVENT_TYPES
+            and isinstance((call_id := event.payload.get("tool_call_id")), str)
+        }
+        try:
+            await round_owner.admit()
+            restarted_staged_ids = await round_owner.fence_restarted_continuation(
+                recorded_ids=published_ids,
+                planned_calls=pending_round.tool_calls,
+                resume_undispatched_siblings=True,
+            )
+            for recorded_call_id in published_ids:
+                await round_owner.record_continuation_scope(recorded_call_id)
+            # Mark dispatched right before any execution (or closure of stored results),
+            # so a crash from here on never replays again.
+            await tool_call_replay.begin_dispatch(
+                self._session_store, session, pending_round.tool_round_id, record[1]
+            )
+            for call_id in call_ids_to_dispatch:
+                await self._session_control.raise_if_interrupted(session.id)
+                tool_call = approval_support.tool_call_request_from_pending(pending_by_id[call_id])
+                assert resolution_metadata is not None
+                async for event, _outcome in round_owner.timed_continuation_dispatch(
+                    self._tool_invocation.execute(
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                        tool_call=tool_call,
+                        request_metadata=resolution_metadata,
+                        budget_limits=tuple(pending_round.budget_limits or ()),
+                        task_id=pending_round.task_id,
+                        model_step=pending_round.model_step,
+                        execution_profile=invocation_context.profile,
+                        invocation_context=invocation_context,
+                        check_policy=False,
+                        policy_result=None,
+                        emit_started=False,
+                        approval_id=pending_approval.approval_id,
+                        input_id=None,
+                        approved_arguments=approved_arguments_by_id.get(call_id),
+                        tool_exposure=pending_round.tool_exposure,
+                        policy_output_secret_resolution_scope="static",
+                        publish_arguments_as_unavailable=len(round_tool_calls) > 1,
+                        tool_round_identity=identity,
+                        taint_labels=taint_labels[call_id],
+                        deferred_terminal_stager=stage_replayed,
+                        deferred_terminal_capture_recorder=round_owner.record_workspace_capture,
+                        resolved_redactor_observer=round_owner.record_redactor,
+                        publication_snapshot_observer=round_owner.record_publication_snapshot,
+                        tool_invocation_observer=invoked_ids.add,
+                    )
+                ):
+                    yield event
+            async with contextlib.aclosing(
+                round_owner.publish_continuation(
+                    already_published_ids=published_ids,
+                    restarted_staged_ids=restarted_staged_ids,
+                )
+            ) as terminal_events:
+                async for event, _outcome in terminal_events:
+                    yield event
+            source_checkpoint, durable_round = await pending_round_reader.load_pending_tool_round(
+                self._session_store,
+                session.id,
+                redactor=self._secret_redactor,
+                consume_on_rejection=True,
+                runtime_session=session,
+            )
+            if (
+                durable_round is None
+                or pending_rounds.pending_tool_round_identity(durable_round) != identity
+            ):
+                raise RuntimeError("Replayed approval round changed before atomic closure.")
+            final_events = await self._session_store.load_events(session.id)
+            final_outcomes = approval_support.recorded_tool_outcomes(
+                events=final_events,
+                approval=pending_approval,
+            )
+            approval_lifecycle_types = {
+                EventType.TOOL_CALL_STARTED,
+                EventType.TOOL_CALL_COMPLETED,
+                EventType.TOOL_CALL_FAILED,
+                EventType.TOOL_CALL_BLOCKED,
+                EventType.TOOL_CALL_APPROVAL_DENIED,
+            }
+            approval_lifecycle_events = [
+                event
+                for event in final_events
+                if event.type in approval_lifecycle_types
+                and event.payload.get("approval_id") == pending_approval.approval_id
+                and identity.matches_payload(event.payload)
+            ]
+            ordered_outcomes = [
+                final_outcomes[call.tool_call_id] for call in durable_round.tool_calls
+            ]
+            tool_result_messages = transcript_helpers.tool_result_messages(
+                ordered_outcomes,
+                tool_round_identity=identity,
+            )
+            transcript_messages = list(tool_result_messages)
+            if durable_round.assistant_message_state == "quarantined":
+                transcript_messages.insert(
+                    0,
+                    transcript_helpers.assistant_message_with_projected_tool_arguments(
+                        tool_round_recovery.ready_assistant_publication_message(durable_round),
+                        ordered_outcomes,
+                    ),
+                )
+            target_checkpoint = approval_support.checkpoint_without_exact_pending_approval_round(
+                source_checkpoint,
+                approval=pending_approval,
+                redactor=self._secret_redactor,
+                runtime_session=session,
+            )
+            marker = post_action_continuation_for_close(
+                source_checkpoint,
+                session=session,
+                wait_checkpoint=(
+                    await self._session_store.load_checkpoint(session.parent_session_id)
+                    if session.parent_session_id is not None
+                    else None
+                ),
+                close_publication_id=f"approval-close:{pending_approval.approval_id}",
+                request_metadata=self._secret_redactor.redact_json_values(
+                    resolution_metadata
+                    if resolution_metadata is not None
+                    else durable_round.request_metadata
+                ),
+                completed_model_step=_completed_tool_round_model_step(durable_round.model_step),
+            )
+            if marker is not None:
+                target_checkpoint[FOREGROUND_CHILD_POST_ACTION_CONTINUATION_KEY] = marker
+            clear_event = approval_support.cleared_event(
+                session=session,
+                agent_name=registered_agent.spec.name,
+                environment_name=environment_name,
+                approval=pending_approval,
+            )
+            prepared_close = approval_publication.prepare_approval_publication(
+                session_id=session.id,
+                publication_id=f"approval-close:{pending_approval.approval_id}",
+                kind="approval-close",
+                intent={
+                    "schema_version": 1,
+                    "approval_id": pending_approval.approval_id,
+                    "tool_call_id": pending_approval.tool_call_id,
+                    "task_id": pending_approval.task_id,
+                    **identity.payload(),
+                    "decision": resolution_intent.decision.value,
+                    "requested_decision": resolution_intent.decision.value,
+                    "resolution_request_digest": resolution_intent.resolution_request_digest,
+                    **closed_with_grant(source_checkpoint, pending_approval.approval_id),
+                    **(
+                        {
+                            "post_action_continuation_digest": runtime_publication_checkpoint_value_digest(
+                                marker
+                            )
+                        }
+                        if marker is not None
+                        else {}
+                    ),
+                    "tool_call_ids": [call.tool_call_id for call in durable_round.tool_calls],
+                    "approval_digest": runtime_publication_checkpoint_value_digest(
+                        pending_approval.model_dump(mode="json")
+                    ),
+                    "pending_round_digest": runtime_publication_checkpoint_value_digest(
+                        durable_round.model_dump(mode="json")
+                    ),
+                    "event_ids": [clear_event.id],
+                    "referenced_event_ids": [event.id for event in approval_lifecycle_events],
+                },
+                source_checkpoint=source_checkpoint,
+                target_checkpoint=target_checkpoint,
+                transcript_messages=transcript_messages,
+                events=[clear_event],
+                referenced_events=approval_lifecycle_events,
+                expected_statuses={SessionStatus.RUNNING},
+                expected_run_epoch=session.run_epoch,
+                expected_transcript_cursor=expected_transcript_cursor,
+                argument_continuity=tool_round_recovery.paused_round_argument_continuity(
+                    durable_round,
+                    source_checkpoint,
+                    edited_call_id=(
+                        None
+                        if pending_approval.tool_call_id not in approved_arguments_by_id
+                        else pending_approval.tool_call_id
+                    ),
+                ),
+            )
+            prepared_events = prepared_close.request.events
+            if len(prepared_events) != 1:
+                raise AssertionError("Approval closure must publish one checkpoint event.")
+            clear_event = prepared_events[0]
+            close_cancellation = await round_owner.commit_continuation_close(
+                approval_publication.publish_approval_with_exact_replay(
+                    prepared_close,
+                    session_store=self._session_store,
+                    event_writer=self._event_writer,
+                    fan_out=False,
+                )
+            )
+            materialized = await self._deferred_input.materialize_expected(
+                session.id,
+                durable_round.deferred_messages,
+                cancellation=close_cancellation,
+                projection_cursor=projection_cursor,
+            )
+            messages[:] = materialized.messages
+            close_cancellation = materialized.cancellation
+            await self._event_writer.fan_out_persisted([clear_event])
+            yield clear_event
+            if close_cancellation is not None:
+                raise close_cancellation
         finally:
             round_owner.finish_dispatch()
             round_owner.finish_continuation_timing()

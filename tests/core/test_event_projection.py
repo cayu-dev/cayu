@@ -2011,6 +2011,7 @@ def test_typed_pause_payload_keys_survive_exact_short_secret_collisions() -> Non
         max_steps_unbounded=True,
         # Set so the optional key is present and its collision handling exercised.
         workspace_id_explicit=True,
+        replay_after_worker_loss=True,
         publish_arguments=True,
         tool_calls=[pending_call],
         # Set so the optional approval context and its nested keys are exercised too.

@@ -153,8 +153,10 @@ async def decide_with_plan(
     planned: list[PendingPlannedToolRun] = []
     first: ToolPolicyResult | None = None
     windows = []
+    replay_after_worker_loss: list[bool] = []
     if decided.decision is not ToolPolicyDecision.ALLOW:
         windows.append(decided.approval_expires_in_seconds)
+        replay_after_worker_loss.append(decided.replay_after_worker_loss)
     for run in runs:
         inner = inner_tools[run.tool_name]
         where = f"{run.tool_name} in {run.place}"
@@ -198,6 +200,7 @@ async def decide_with_plan(
         asks = answer.decision is not ToolPolicyDecision.ALLOW
         if asks:
             windows.append(answer.approval_expires_in_seconds)
+            replay_after_worker_loss.append(answer.replay_after_worker_loss)
             if first is None or decision_strength(answer) > decision_strength(first):
                 text = f"It runs {where}"
                 first = answer.model_copy(
@@ -219,7 +222,15 @@ async def decide_with_plan(
         decided = first
     bounded = [window for window in windows if window is not None]
     decided = decided.model_copy(
-        update={"approval_expires_in_seconds": min(bounded) if bounded else None}
+        update={
+            "approval_expires_in_seconds": min(bounded) if bounded else None,
+            **(
+                {"replay_after_worker_loss": all(replay_after_worker_loss)}
+                if decided.decision is ToolPolicyDecision.REQUIRE_APPROVAL
+                and replay_after_worker_loss
+                else {}
+            ),
+        }
     )
     decided._planned_runs = tuple(planned)
     return decided

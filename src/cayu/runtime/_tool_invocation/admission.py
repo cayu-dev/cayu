@@ -1446,6 +1446,7 @@ class ToolInvocationAdmission:
         selected: ToolPolicyResult | None = None
         metadata: dict[str, Any] = {}
         windows: list[float] = []
+        replay_after_worker_loss: list[bool] = []
         for arguments in argument_sets:
             projected = request.model_copy(deep=True)
             projected.arguments = copy_durable_json_value(arguments, "policy arguments")
@@ -1463,12 +1464,12 @@ class ToolInvocationAdmission:
                 )
             metadata.update(result.metadata)
             # One person answers for every part, so the shortest window of any is the call's,
-            # whichever decision is taken for it.
-            if (
-                result.decision is not ToolPolicyDecision.ALLOW
-                and result.approval_expires_in_seconds is not None
-            ):
-                windows.append(result.approval_expires_in_seconds)
+            # whichever decision is taken for it; replay after worker loss holds only if every
+            # approval-requiring part opted in.
+            if result.decision is not ToolPolicyDecision.ALLOW:
+                if result.approval_expires_in_seconds is not None:
+                    windows.append(result.approval_expires_in_seconds)
+                replay_after_worker_loss.append(result.replay_after_worker_loss)
             if selected is None or decision_strength(result) > decision_strength(selected):
                 selected = result
         assert selected is not None
@@ -1476,6 +1477,12 @@ class ToolInvocationAdmission:
             update={
                 "metadata": metadata,
                 "approval_expires_in_seconds": min(windows, default=None),
+                **(
+                    {"replay_after_worker_loss": all(replay_after_worker_loss)}
+                    if selected.decision is ToolPolicyDecision.REQUIRE_APPROVAL
+                    and replay_after_worker_loss
+                    else {}
+                ),
             }
         )
         if not may_hold:
@@ -1579,9 +1586,19 @@ class ToolInvocationAdmission:
             raise RuntimeError("Session already has a pending tool approval.")
 
         round_ttls = [policy_result.approval_expires_in_seconds]
+        replay_after_worker_loss = (
+            policy_result.decision is ToolPolicyDecision.REQUIRE_APPROVAL
+            and policy_result.replay_after_worker_loss
+        )
         if policy_outcomes is not None:
             round_ttls.extend(
                 outcome.result.approval_expires_in_seconds
+                for outcome in policy_outcomes
+                if outcome.result is not None
+                and outcome.result.decision == ToolPolicyDecision.REQUIRE_APPROVAL
+            )
+            replay_after_worker_loss = replay_after_worker_loss and all(
+                outcome.result.replay_after_worker_loss
                 for outcome in policy_outcomes
                 if outcome.result is not None
                 and outcome.result.decision == ToolPolicyDecision.REQUIRE_APPROVAL
@@ -1632,6 +1649,7 @@ class ToolInvocationAdmission:
             ),
             retry_policy=copy_retry_policy(retry_policy) if retry_policy is not None else None,
             expires_at=expires_at,
+            replay_after_worker_loss=replay_after_worker_loss,
             approval_context=await approval_context(
                 session_store=self._session_store,
                 session_id=session.id,

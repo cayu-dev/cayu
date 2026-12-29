@@ -9,24 +9,31 @@ before dispatch, so a crash during the replay never replays again.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime
 from hashlib import sha256
 from typing import Any
 
+from cayu.approvals.tools import PendingToolApproval, ToolApprovalDecision
 from cayu.context.structured_output import STRUCTURED_OUTPUT_TOOL_NAME
 from cayu.events import Event, EventType
+from cayu.execution_units import ModelAttemptIdentity
+from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _runtime_records as runtime_records
+from cayu.runtime._run_limits import LimitEvaluation, RunLimitGate
 from cayu.runtime._tool_identity import tool_idempotency_key
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
+from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._operation_records import SessionOperationPublication
 from cayu.sessions._tool_call_replay_scope import STORAGE_KEY, owner_scope
 from cayu.sessions.authority import SessionRunFenced
-from cayu.sessions.records import Session
+from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.store import SessionStore
 from cayu.tools._policy_evidence import ToolPolicyEvidence
 from cayu.tools.base import ToolEffect
 from cayu.tools.policy import ToolPolicyDecision
+from cayu.vaults.redaction import SecretRedactor
 
 _REPLAYABLE_EFFECTS = frozenset({ToolEffect.NONE, ToolEffect.IDEMPOTENT})
 
@@ -42,6 +49,64 @@ def _key(session_id: str, tool_round_id: str) -> str:
     return STORAGE_KEY + digest
 
 
+def _approval_replay_eligible(
+    *,
+    pending_round: pending_rounds.PendingToolRound,
+    pending_approval: PendingToolApproval,
+    resolution_intent: pending_approval_reader.ApprovalResolutionIntent | None,
+    now: datetime | None,
+    execution_profile_fingerprint: str | None,
+    unfinished_call_ids: set[str],
+    started_call_ids: set[str],
+) -> bool:
+    """Whether an approved round satisfies its opt-in and still-valid approval bounds."""
+
+    if (
+        not pending_approval.replay_after_worker_loss
+        or pending_approval.environment_name is not None
+        or pending_approval.task_id is not None
+        or pending_round.policy_state != "planned"
+        or (
+            pending_round.tool_round_id,
+            pending_round.model_step_id,
+            pending_round.model_attempt_id,
+        )
+        != (
+            pending_approval.tool_round_id,
+            pending_approval.model_step_id,
+            pending_approval.model_attempt_id,
+        )
+        or [call.model_dump(mode="json") for call in pending_round.tool_calls]
+        != [call.model_dump(mode="json") for call in pending_approval.tool_calls]
+        or pending_approval.secret_resolution_scope != "static"
+        or not pending_approval_reader.pending_approval_scope_matches_round(
+            pending_approval, pending_round
+        )
+        or resolution_intent is None
+        or resolution_intent.decision is not ToolApprovalDecision.APPROVE
+        or now is None
+        or approval_support.pending_approval_expired(pending_approval, now)
+        or (
+            resolution_intent.pause_resolved_at is not None
+            and approval_support.pending_approval_expired(
+                pending_approval, resolution_intent.pause_resolved_at
+            )
+        )
+        or pending_approval.execution_profile_fingerprint is None
+        or execution_profile_fingerprint is None
+        or pending_approval.execution_profile_fingerprint != execution_profile_fingerprint
+        or not unfinished_call_ids <= started_call_ids
+    ):
+        return False
+    try:
+        approval_support.require_resolution_intent_matches_approval(
+            resolution_intent, approval=pending_approval
+        )
+    except RuntimeError:
+        return False
+    return True
+
+
 def replayable_calls(
     *,
     pending_round: pending_rounds.PendingToolRound,
@@ -49,12 +114,18 @@ def replayable_calls(
     secret_resolution_scope: str,
     unfinished_call_ids: set[str],
     started_call_ids: set[str],
+    pending_approval: PendingToolApproval | None = None,
+    resolution_intent: pending_approval_reader.ApprovalResolutionIntent | None = None,
+    now: datetime | None = None,
+    execution_profile_fingerprint: str | None = None,
 ) -> tuple[str, ...]:
     """Return started unfinished calls when all unfinished calls qualify.
 
     Only plain static-scope application tools qualify: replay must reuse the
     round's sealed redactor, and tools that own child sessions, workspace
     mutation, effect journals or their own durable recovery keep those paths.
+    When ``pending_approval`` is given, an opted-in approved ``IDEMPOTENT`` call
+    qualifies too if its recorded approval still holds.
     """
 
     if (
@@ -66,15 +137,36 @@ def replayable_calls(
         or not unfinished_call_ids & started_call_ids
     ):
         return ()
+    if pending_approval is not None and not _approval_replay_eligible(
+        pending_round=pending_round,
+        pending_approval=pending_approval,
+        resolution_intent=resolution_intent,
+        now=now,
+        execution_profile_fingerprint=execution_profile_fingerprint,
+        unfinished_call_ids=unfinished_call_ids,
+        started_call_ids=started_call_ids,
+    ):
+        return ()
     selected: list[str] = []
     for call in pending_round.tool_calls:
         if call.tool_call_id not in unfinished_call_ids:
             continue
         registered = registered_agent.executable_tool(call.tool_name)
+        allowed_effect = registered is not None and (
+            registered.effect is ToolEffect.IDEMPOTENT
+            if call.policy_decision == ToolPolicyDecision.REQUIRE_APPROVAL.value
+            else registered.effect in _REPLAYABLE_EFFECTS
+        )
+        allowed_decision = (
+            call.policy_decision
+            in {ToolPolicyDecision.ALLOW.value, ToolPolicyDecision.REQUIRE_APPROVAL.value}
+            if pending_approval is not None
+            else call.policy_decision == ToolPolicyDecision.ALLOW.value
+        )
         if (
             registered is None
             or call.tool_name == STRUCTURED_OUTPUT_TOOL_NAME
-            or registered.effect not in _REPLAYABLE_EFFECTS
+            or not allowed_effect
             or registered.workspace_mutation
             or registered.execution_requirements
             or registered.auxiliary_inference is not None
@@ -84,9 +176,10 @@ def replayable_calls(
             or call.targeted_tool_grant_id is not None
             or call.targeted_tool_invocation is not None
             or call.targeted_tool_rejection is not None
+            or (pending_approval is not None and bool(call.planned_runs))
             or pending_approval_reader.effective_tool_policy_evidence(call)
             is not ToolPolicyEvidence.AUTHORITATIVE
-            or call.policy_decision != ToolPolicyDecision.ALLOW.value
+            or not allowed_decision
         ):
             return ()
         if call.tool_call_id in started_call_ids:
@@ -227,3 +320,76 @@ async def begin_dispatch(
         expected="elected",
         desired="dispatched",
     )
+
+
+async def elected_approval_replay_round_id(
+    store: SessionStore,
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    *,
+    redactor: SecretRedactor | None = None,
+) -> str | None:
+    """Return the round id when ``checkpoint`` holds an opted-in approval with an elected replay."""
+
+    approval = pending_approval_reader.pending_approval_from_checkpoint(
+        checkpoint, redactor=redactor
+    )
+    if (
+        approval is None
+        or not approval.replay_after_worker_loss
+        or pending_approval_reader.approval_resolution_intent_from_checkpoint(
+            checkpoint, redactor=redactor
+        )
+        is None
+    ):
+        return None
+    record = await load_record(store, session, approval.tool_round_id)
+    if record is not None and record[0] == "elected":
+        return approval.tool_round_id
+    return None
+
+
+def may_resume_pending_approval(
+    checkpoint: dict[str, Any] | None,
+    *,
+    session: Session,
+    redactor: SecretRedactor,
+    elected_round_id: str | None,
+    target_changed: bool,
+) -> bool:
+    """Return True when ``checkpoint`` has no blocking pending tool approval."""
+
+    approval = pending_approval_reader.pending_approval_from_checkpoint(
+        checkpoint, redactor=redactor, consume_on_rejection=True
+    )
+    if approval is None:
+        return True
+    return (
+        elected_round_id is not None
+        and approval.tool_round_id == elected_round_id
+        and not target_changed
+        and session.status != SessionStatus.COMPLETED
+        and pending_round_reader.pending_tool_round_from_checkpoint(
+            checkpoint, redactor=redactor, runtime_session=session
+        )
+        is not None
+    )
+
+
+def make_replay_admitter(
+    build_gate: Callable[[], RunLimitGate],
+) -> tuple[Callable[[ModelAttemptIdentity], Awaitable[bool]], list[LimitEvaluation]]:
+    """Build a lazy limit-gate callback and evaluation collector for tool-call replay."""
+
+    gate: RunLimitGate | None = None
+    evaluations: list[LimitEvaluation] = []
+
+    async def admit(identity: ModelAttemptIdentity) -> bool:
+        nonlocal gate
+        if gate is None:
+            gate = build_gate()
+        evaluation = await gate.evaluate_limits(execution_identity=identity)
+        evaluations.append(evaluation)
+        return evaluation.decision is None
+
+    return admit, evaluations

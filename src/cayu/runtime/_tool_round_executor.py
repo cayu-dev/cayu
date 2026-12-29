@@ -102,6 +102,7 @@ from cayu.runtime import _approval_publication as approval_publication
 from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
+from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime import _transcript as transcript_helpers
@@ -1057,6 +1058,26 @@ class ToolRoundExecutor:
             expected_ids is not None and pending_approval.tool_call_id not in expected_ids
         ):
             return
+        if (
+            pending_approval_reader.approval_resolution_intent_from_checkpoint(
+                copied_checkpoint,
+                redactor=self._secret_redactor,
+            )
+            is not None
+        ):
+            # A decided approval already entered execution/replay; keep the
+            # approval and round intact so the call stays unsettled and spend
+            # any elected replay record so a later caller cannot replay it.
+            session = await self._session_store.load(session_id)
+            if session is not None:
+                record = await tool_call_replay.load_record(
+                    self._session_store, session, pending_approval.tool_round_id
+                )
+                if record is not None and record[0] == "elected":
+                    await tool_call_replay.begin_dispatch(
+                        self._session_store, session, pending_approval.tool_round_id, record[1]
+                    )
+            return
         await self._session_store.transform_checkpoint(
             session_id,
             lambda current_session, current_checkpoint: (
@@ -1081,6 +1102,14 @@ class ToolRoundExecutor:
             raise RuntimeError(
                 "Pending approval can be cleared for interruption only while interrupting."
             )
+        if (
+            pending_approval_reader.approval_resolution_intent_from_checkpoint(
+                checkpoint,
+                redactor=self._secret_redactor,
+            )
+            is not None
+        ):
+            return {} if checkpoint is None else copy_durable_record(checkpoint, "checkpoint")
         copied = approval_support.checkpoint_without_exact_pending_approval(
             checkpoint,
             approval=approval,

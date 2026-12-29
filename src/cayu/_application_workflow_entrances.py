@@ -196,8 +196,13 @@ class WorkflowEntrances:
           tool that had started runs again with the same ``ToolContext.idempotency_key``,
           if current policy allows it. The outcome of any other started call is unknown:
           it reads ``unsettled``, and is never sent again.
-          An approved call that had started isn't replayed either: record what it did
-          with ``recover_tool_approval``.
+          An approved call that had started isn't replayed by default either: record what
+          it did with ``recover_tool_approval``. When the tool policy opted in with
+          ``replay_after_worker_loss=True`` on an ``IDEMPOTENT`` tool, a takeover replays
+          it once with the approved arguments (including an approver's edits) and the
+          original ``ToolContext.idempotency_key``, provided the recorded approval still
+          holds (not expired, same execution profile, no stop or cancellation) and current
+          policy doesn't deny it.
         - Another process is running it: raises ``SessionExecutionInProgress``. Call
           again later; after a crash that is once the lost process's lease expired.
 

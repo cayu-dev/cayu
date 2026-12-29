@@ -1452,6 +1452,7 @@ def validate_tool_policy_result(result: ToolPolicyResult) -> ToolPolicyResult:
         metadata=copy_durable_metadata(result.metadata, "metadata"),
         command_denial_code=result.command_denial_code,
         approval_expires_in_seconds=result.approval_expires_in_seconds,
+        replay_after_worker_loss=result.replay_after_worker_loss,
     )
 
 
