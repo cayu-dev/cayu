@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from tarfile import BLOCKSIZE, HeaderError, ReadError
 from typing import IO, Any, BinaryIO, Self
 
-from cayu.vaults.redaction import SecretRedactor
+from cayu.vaults.redaction import SecretRedactor, _base64_forms
 
 # The read size only paces the copy; each scan keeps what a secret spanning two reads needs.
 _READ_BYTES = 1024 * 1024
@@ -99,8 +99,12 @@ def redact_tar_stream(
     ``SecretInBinaryFileError``, since cutting bytes out of it would corrupt it
     silently. The archive is also refused, with ``ValueError``, when a name, link
     target or owner name holds one, when a member is not a file, directory or link,
-    and when it is damaged or cut short. A secret that is itself compressed, encrypted
-    or encoded another way (base64) can't be recognized.
+    and when it is damaged or cut short. When ``redactor`` was built with
+    ``with_base64_forms()``, each spelling's standard and URL-safe base64 forms
+    are matched too (in text files, binary files, names and link targets; inside
+    a longer encoded value, up to one character at each edge may stay). Base64
+    broken across lines, hex, compressed or encrypted content, and a secret
+    encoded twice can't be recognized.
 
     ``source`` is a plain or gzip-compressed tar; ``destination`` is written as plain PAX tar. Headers
     are written anew from the fields above plus mode, owner ids and time: other PAX
@@ -230,12 +234,17 @@ def _every_form(redactor: SecretRedactor) -> tuple[SecretRedactor, tuple[bytes, 
     """Every form in which the scrub knows a secret, built outward as a program would.
 
     Spellings come first (line endings, composed or decomposed accents), then the escapes
-    of each spelling, then the bytes of each of those. The redactor holds the text forms,
-    which it finds and replaces as UTF-8; the byte strings are the same forms in other
-    encodings, which are only found.
+    and (when enabled) base64 forms of each spelling, then the bytes of each of those.
+    The redactor holds the text forms, which it finds and replaces as UTF-8; the byte
+    strings are the same forms in other encodings, which are only found.
     """
 
-    spelled = {text for value in redactor._values for text in _spellings(value)}
+    source_spelled = {text for value in redactor._source_values for text in _spellings(value)}
+    spelled = source_spelled | {
+        text for value in redactor._literal_values for text in _spellings(value)
+    }
+    if redactor._include_base64_forms:
+        spelled |= {form for text in source_spelled for form in _base64_forms(text)}
     # Twice, since a CLI's record nests JSON text inside JSON.
     forms = SecretRedactor(tuple(spelled)).with_python_repr_forms().with_python_repr_forms()
     encoded = {

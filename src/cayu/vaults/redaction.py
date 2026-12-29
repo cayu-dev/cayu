@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import codecs
 import hmac
 import json
@@ -65,7 +66,11 @@ class SecretRedactor:
         values: set[str] = set()
         for secret in _secret_items(secrets):
             values.add(_secret_value(secret))
-        self._values = tuple(sorted(values, key=len, reverse=True))
+        ordered = _sorted_values(values)
+        self._source_values = ordered
+        self._literal_values: tuple[str, ...] = ()
+        self._include_base64_forms = False
+        self._values = ordered
         self._pattern = _redaction_pattern(self._values)
 
     @property
@@ -92,11 +97,15 @@ class SecretRedactor:
     def with_secret(self, secret: str | SecretStr | ResolvedSecret) -> SecretRedactor:
         value = _secret_value(secret)
         require_nonblank(value, "secret")
-        if value in self._values:
+        if value in self._source_values:
             return self
-        values = set(self._values)
+        values = set(self._source_values)
         values.add(value)
-        return SecretRedactor._from_values(tuple(sorted(values, key=len, reverse=True)))
+        return SecretRedactor._from_values(
+            _sorted_values(values),
+            literal_values=self._literal_values,
+            include_base64_forms=self._include_base64_forms,
+        )
 
     def merged_with(self, other: SecretRedactor) -> SecretRedactor:
         """Combine two registries without exposing either registry's values."""
@@ -104,7 +113,37 @@ class SecretRedactor:
         if not isinstance(other, SecretRedactor):
             raise TypeError("other must be a SecretRedactor.")
         return SecretRedactor._from_values(
-            tuple(sorted(set(self._values) | set(other._values), key=len, reverse=True))
+            _sorted_values(set(self._source_values) | set(other._source_values)),
+            literal_values=_sorted_values(set(self._literal_values) | set(other._literal_values)),
+            include_base64_forms=self._include_base64_forms or other._include_base64_forms,
+        )
+
+    def with_base64_forms(self) -> SecretRedactor:
+        """Also match each secret's UTF-8 bytes in standard and URL-safe base64.
+
+        Matches each secret encoded alone, with and without ``=`` padding, and
+        inside a longer value at all three byte offsets modulo three (trimmed of
+        edge characters that depend on neighbouring bytes; a form with no
+        character left is omitted). Inside a longer encoded value, up to one
+        character at each edge may stay, holding at most a few bits of the
+        secret.
+
+        This is opt-in with no minimum secret length: short secrets produce short
+        encoded forms that can match unrelated text, so the application decides
+        whether to enable it. The choice is remembered across ``with_secret``,
+        ``merged_with`` (when either side enables it, for both sides' secrets),
+        ``with_python_repr_forms``, and ``with_line_forms``; derived fragments
+        added by ``with_python_repr_forms`` or ``with_line_forms`` are not
+        themselves base64-encoded. Base64 broken across lines, hex, compressed
+        or encrypted content, and a secret encoded twice remain unrecognized.
+        """
+
+        if self._include_base64_forms:
+            return self
+        return SecretRedactor._from_values(
+            self._source_values,
+            literal_values=self._literal_values,
+            include_base64_forms=True,
         )
 
     def with_python_repr_forms(self) -> SecretRedactor:
@@ -117,12 +156,18 @@ class SecretRedactor:
         to the secret itself are not added.
         """
 
-        values = set(self._values)
-        for value in self._values:
-            values.update(_python_escaped_forms(value))
-        if len(values) == len(self._values):
+        current = set(self._source_values) | set(self._literal_values)
+        literal = set(self._literal_values)
+        for value in current:
+            literal.update(_python_escaped_forms(value))
+        literal.difference_update(self._source_values)
+        if len(literal) == len(self._literal_values):
             return self
-        return SecretRedactor._from_values(tuple(sorted(values, key=len, reverse=True)))
+        return SecretRedactor._from_values(
+            self._source_values,
+            literal_values=_sorted_values(literal),
+            include_base64_forms=self._include_base64_forms,
+        )
 
     def with_line_forms(self) -> SecretRedactor:
         """Also match each line of a multiline secret on its own.
@@ -135,14 +180,20 @@ class SecretRedactor:
         must not keep any fragment, after redacting the whole secret first.
         """
 
-        values = set(self._values)
-        for value in self._values:
+        current = set(self._source_values) | set(self._literal_values)
+        literal = set(self._literal_values)
+        for value in current:
             lines = value.splitlines()
             if len(lines) > 1:
-                values.update(line.strip() for line in lines if line.strip())
-        if len(values) == len(self._values):
+                literal.update(line.strip() for line in lines if line.strip())
+        literal.difference_update(self._source_values)
+        if len(literal) == len(self._literal_values):
             return self
-        return SecretRedactor._from_values(tuple(sorted(values, key=len, reverse=True)))
+        return SecretRedactor._from_values(
+            self._source_values,
+            literal_values=_sorted_values(literal),
+            include_base64_forms=self._include_base64_forms,
+        )
 
     def diagnostic_mask(self) -> Callable[[str], str]:
         """Return a mask for diagnostic text, such as a rendered traceback.
@@ -196,12 +247,21 @@ class SecretRedactor:
 
         if not isinstance(other, SecretRedactor):
             raise TypeError("other must be a SecretRedactor.")
-        return self._values == other._values
+        return (
+            self._source_values == other._source_values
+            and self._literal_values == other._literal_values
+            and self._include_base64_forms == other._include_base64_forms
+        )
 
     def keyed_digest(self, key: bytes) -> str:
         """Tell the same registry again later, without keeping its values."""
 
-        return hmac.new(key, json.dumps(sorted(self._values)).encode(), "sha256").hexdigest()
+        payload: Any = (
+            {"values": sorted(self._values), "base64": True}
+            if self._include_base64_forms
+            else sorted(self._values)
+        )
+        return hmac.new(key, json.dumps(payload, sort_keys=True).encode(), "sha256").hexdigest()
 
     def is_exact_secret(self, value: str) -> bool:
         """Return whether *value* exactly equals one registered secret."""
@@ -225,7 +285,7 @@ class SecretRedactor:
         if not self._values:
             return value
         normalized = SecretRedactor._from_values(
-            tuple(sorted({secret.upper() for secret in self._values}, key=len, reverse=True))
+            _sorted_values({secret.upper() for secret in self._values})
         )
         return normalized.redact_text(value)
 
@@ -237,7 +297,7 @@ class SecretRedactor:
         if not self._values:
             return value
         normalized = SecretRedactor._from_values(
-            tuple(sorted({secret.strip() for secret in self._values}, key=len, reverse=True))
+            _sorted_values({secret.strip() for secret in self._values})
         )
         return normalized.redact_text(value)
 
@@ -903,10 +963,29 @@ class SecretRedactor:
         raise AssertionError("copy_json_value returned non-JSON-compatible data.")
 
     @classmethod
-    def _from_values(cls, values: tuple[str, ...]) -> SecretRedactor:
+    def _from_values(
+        cls,
+        values: tuple[str, ...],
+        *,
+        literal_values: tuple[str, ...] = (),
+        include_base64_forms: bool = False,
+    ) -> SecretRedactor:
         redactor = cls()
-        redactor._values = values
-        redactor._pattern = _redaction_pattern(values)
+        redactor._source_values = values
+        redactor._literal_values = (
+            _sorted_values(set(literal_values) - set(values)) if literal_values else ()
+        )
+        redactor._include_base64_forms = include_base64_forms
+        expanded = set(values) | set(redactor._literal_values)
+        if include_base64_forms and values:
+            for value in values:
+                expanded.update(_base64_forms(value))
+        redactor._values = (
+            values
+            if not redactor._literal_values and not include_base64_forms
+            else _sorted_values(expanded)
+        )
+        redactor._pattern = _redaction_pattern(redactor._values)
         return redactor
 
     def _ordered_byte_patterns(self) -> tuple[tuple[bytes, bool], ...]:
@@ -1959,6 +2038,30 @@ def _marker_spans(value: bytes, marker: bytes) -> tuple[tuple[int, int], ...]:
         spans.append((start, start + len(marker)))
         start = value.find(marker, start + len(marker))
     return tuple(spans)
+
+
+def _sorted_values(values: Collection[str]) -> tuple[str, ...]:
+    return tuple(sorted(values, key=lambda value: (-len(value), value)))
+
+
+def _base64_forms(value: str) -> set[str]:
+    """Standard and URL-safe base64 forms of *value*'s UTF-8 bytes."""
+
+    raw = value.encode("utf-8", "surrogatepass")
+    if not raw:
+        return set()
+    forms: set[str] = set()
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        full = encode(raw).decode("ascii")
+        forms.add(full)
+        forms.add(full.rstrip("="))
+        for offset in (0, 1, 2):
+            encoded = encode(b"\x00" * offset + raw).decode("ascii")
+            start = (8 * offset + 5) // 6
+            end = (8 * (offset + len(raw))) // 6
+            if start < end:
+                forms.add(encoded[start:end])
+    return forms
 
 
 def _quoted_inner_forms(rendered: str, prefix: int) -> set[str]:

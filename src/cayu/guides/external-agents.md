@@ -1215,9 +1215,11 @@ refused when a binary file, name or link target holds one, when a member is not 
 directory or link, and when it is damaged or cut short: cutting bytes out of a binary
 would break it without saying so. Extended attributes are left out. A secret is known
 with other line endings or accents composed another way, escaped as JSON or Python text
-does it, and in common encodings. Compressed, encrypted, base64-encoded or otherwise
-rewritten, it can't be recognized, so leave out what you don't need, such as archives and
-caches the CLI made.
+does it, and in common encodings. With `.with_base64_forms()`, it is also known in
+standard and URL-safe base64 (up to one character at each edge may stay inside a longer
+encoded value). Base64 broken across lines, hex, compressed or encrypted content, a
+secret encoded twice, or one otherwise rewritten can't be recognized, so leave out what
+you don't need, such as archives and caches the CLI made.
 
 ```python
 import asyncio
@@ -1233,7 +1235,7 @@ if listing.truncated:
 with tempfile.TemporaryFile() as tree, tempfile.TemporaryFile() as clean:
     await workspace.read_tar_stream(listing.paths, tree, max_file_bytes=max_file_bytes)
     tree.seek(0)
-    redactor = SecretRedactor([*prepared.secret_values, *other_secrets])
+    redactor = SecretRedactor([*prepared.secret_values, *other_secrets]).with_base64_forms()
     # It reads the whole tree, so keep it off the event loop.
     result = await asyncio.to_thread(redact_tar_stream, tree, clean, redactor)
     size = clean.tell()

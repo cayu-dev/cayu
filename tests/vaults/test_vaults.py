@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from itertools import product
 
@@ -1241,3 +1242,212 @@ def test_python_repr_forms_cover_nested_and_encoded_forms() -> None:
         assert "secret" not in redactor.redact_text(rendered), rendered
     # Cut margins use the longest form, here the doubly escaped one.
     assert redactor.max_secret_utf8_bytes >= len(repr(repr(secret))) - 4
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        # Exercises +, /, -, _ strictly inside the trimmed slice across all three byte lengths mod 3.
+        "tok~?>~??>>??é-0123",
+        "tok~?>~??>>??é-01234",
+        "tok~?>~??>>??é-012345",
+    ],
+)
+@pytest.mark.parametrize(
+    ("alphabet", "encode"),
+    [
+        ("standard", base64.b64encode),
+        ("urlsafe", base64.urlsafe_b64encode),
+    ],
+)
+def test_base64_forms_match_alone_and_at_every_offset_in_both_alphabets(
+    secret: str,
+    alphabet: str,
+    encode,
+) -> None:
+    raw = secret.encode("utf-8")
+    redactor = SecretRedactor(secret).with_base64_forms()
+    plain = SecretRedactor(secret)
+
+    padded = encode(raw).decode("ascii")
+    unpadded = padded.rstrip("=")
+    # Verify this secret exercises alphabet-specific characters so both alphabets are tested.
+    if alphabet == "standard":
+        assert "+" in padded and "/" in padded
+    else:
+        assert "-" in padded and "_" in padded
+
+    # Encoded alone, with and without padding: nothing of the secret or padding stays behind.
+    for alone in (padded, unpadded):
+        assert redactor.redact_text(alone) == REDACTED_SECRET
+        assert redactor.redact_text(f"token={alone} ok") == f"token={REDACTED_SECRET} ok"
+        assert redactor.redact_json({"val": alone, alone: "v"}) == {
+            "val": REDACTED_SECRET,
+            REDACTED_SECRET: "v",
+        }
+        # Default redactor without with_base64_forms() behaves as before.
+        assert plain.redact_text(alone) == alone
+        assert plain.redact_json({"val": alone}) == {"val": alone}
+
+    # Inside a longer value at all three byte offsets modulo three (including Basic auth).
+    for offset in (0, 1, 2):
+        start = (8 * offset + 5) // 6
+        end = (8 * (offset + len(raw))) // 6
+        prefix = b"u" * offset
+        longer = encode(prefix + raw + b"~").decode("ascii")
+        inner = longer[start:end]
+        assert len(inner) >= 12
+        if alphabet == "standard":
+            assert "+" in inner and "/" in inner
+        else:
+            assert "-" in inner and "_" in inner
+        assert plain.redact_text(longer) == longer
+
+        redacted_text = redactor.redact_text(longer)
+        assert inner not in redacted_text
+        assert REDACTED_SECRET in redacted_text
+        # At most one edge character before/after the redacted inner slice stays.
+        assert redacted_text == longer[:start] + REDACTED_SECRET + longer[end:]
+
+        redacted_json = redactor.redact_json({"auth": f"Basic {longer}", longer: 1})
+        assert inner not in redacted_json["auth"]
+        assert REDACTED_SECRET in redacted_json["auth"]
+        assert all(inner not in key for key in redacted_json)
+
+        # Streaming redaction split right in the middle of the encoded form matches redact_text.
+        encoded_bytes = f"Basic {longer}\n".encode("ascii")
+        mid = len(b"Basic ") + start + (end - start) // 2
+        stream = redactor.stream_bytes()
+        streamed = (
+            stream.feed(encoded_bytes[:mid])
+            + stream.feed(encoded_bytes[mid:])
+            + stream.finish_complete()
+        )
+        assert streamed.decode("ascii") == redactor.redact_text(encoded_bytes.decode("ascii"))
+
+    # Basic authorization header: "user:" (5 bytes, offset 2 mod 3) before secret.
+    basic = encode(b"user:" + raw).decode("ascii")
+    basic_redacted = redactor.redact_text(f"Authorization: Basic {basic}")
+    assert REDACTED_SECRET in basic_redacted
+    assert plain.redact_text(f"Authorization: Basic {basic}") == f"Authorization: Basic {basic}"
+
+    # Double-encoded stays unrecognized, and calling with_base64_forms() twice does not double-encode.
+    double_encoded = encode(padded.encode("ascii")).decode("ascii")
+    assert redactor.with_base64_forms() is redactor
+    assert redactor.redact_text(double_encoded) == double_encoded
+
+
+def test_base64_forms_handle_one_and_two_byte_secrets() -> None:
+    for short in ("X", "XY"):
+        redactor = SecretRedactor(short).with_base64_forms()
+        padded = base64.b64encode(short.encode()).decode("ascii")
+        unpadded = padded.rstrip("=")
+        assert redactor.redact_text(padded) == REDACTED_SECRET
+        assert redactor.redact_text(unpadded) == REDACTED_SECRET
+        assert "" not in redactor._values
+
+
+def test_base64_forms_choice_is_kept_across_additions_merges_and_other_forms() -> None:
+    first = "first-secret?>?~"
+    second = "second-secret?>?~"
+    second_std = base64.b64encode(second.encode()).decode("ascii")
+    second_url = base64.urlsafe_b64encode(second.encode()).decode("ascii").rstrip("=")
+    first_std = base64.b64encode(first.encode()).decode("ascii")
+    first_double = base64.b64encode(first_std.encode()).decode("ascii")
+
+    # Empty redactor remembers the choice for a secret added later.
+    from_empty = SecretRedactor().with_base64_forms().with_secret(second)
+    assert from_empty.redact_text(second_std) == REDACTED_SECRET
+    assert from_empty.redact_text(second_url) == REDACTED_SECRET
+
+    # with_secret keeps the choice and does not double-encode earlier secrets.
+    added = SecretRedactor(first).with_base64_forms().with_secret(second)
+    assert added.redact_text(first_std) == REDACTED_SECRET
+    assert added.redact_text(second_std) == REDACTED_SECRET
+    assert added.redact_text(first_double) == first_double
+
+    # merged_with enables base64 for both sides' secrets when either side has it.
+    left_on = SecretRedactor(first).with_base64_forms().merged_with(SecretRedactor(second))
+    right_on = SecretRedactor(first).merged_with(SecretRedactor(second).with_base64_forms())
+    for merged in (left_on, right_on):
+        assert merged.redact_text(first_std) == REDACTED_SECRET
+        assert merged.redact_text(second_std) == REDACTED_SECRET
+        assert merged.redact_text(second_url) == REDACTED_SECRET
+        assert merged.redact_text(first_double) == first_double
+    assert left_on.has_same_registry(right_on)
+
+    # with_python_repr_forms and with_line_forms keep the choice for later secrets.
+    multiline = "line-one\nline-two-secret"
+    after_repr = (
+        SecretRedactor(multiline).with_base64_forms().with_python_repr_forms().with_secret(second)
+    )
+    assert after_repr.redact_text(second_std) == REDACTED_SECRET
+    assert "line-two-secret" not in after_repr.redact_text(repr(multiline))
+
+    after_lines = (
+        SecretRedactor(multiline).with_base64_forms().with_line_forms().with_secret(second)
+    )
+    assert after_lines.redact_text(second_std) == REDACTED_SECRET
+    assert after_lines.redact_text("line-two-secret") == REDACTED_SECRET
+
+    # Plain single-line secrets (early return path) also keep the choice.
+    assert (
+        SecretRedactor("plain")
+        .with_base64_forms()
+        .with_python_repr_forms()
+        .with_secret(second)
+        .redact_text(second_std)
+        == REDACTED_SECRET
+    )
+    assert (
+        SecretRedactor("plain")
+        .with_base64_forms()
+        .with_line_forms()
+        .with_secret(second)
+        .redact_text(second_std)
+        == REDACTED_SECRET
+    )
+
+    # Registry comparison and keyed digest distinguish base64 mode even when empty.
+    assert not SecretRedactor().with_base64_forms().has_same_registry(SecretRedactor())
+    assert SecretRedactor().with_base64_forms().keyed_digest(b"k") != SecretRedactor().keyed_digest(
+        b"k"
+    )
+    assert SecretRedactor(first).with_base64_forms().keyed_digest(b"k") != SecretRedactor(
+        first
+    ).keyed_digest(b"k")
+
+    # Adding a secret that happens to equal another secret's base64 form still encodes it.
+    chained = SecretRedactor(first).with_base64_forms().with_secret(first_std)
+    assert chained.redact_text(first_double) == REDACTED_SECRET
+
+
+def test_base64_forms_do_not_encode_line_fragments_in_diagnostic_mask() -> None:
+    import json
+
+    service_account = json.dumps({"private_key": "secret-body-value"}, indent=2)
+    redactor = SecretRedactor(service_account).with_base64_forms()
+    mask = redactor.diagnostic_mask()
+
+    traceback_text = (
+        "Traceback: ValueError: field 'name' failed in module foo.py line 12 (ew fQ 79)"
+    )
+    assert mask(traceback_text) == traceback_text
+
+    encoded = base64.b64encode(service_account.encode("utf-8")).decode("ascii")
+    assert mask(f"payload={encoded}") == f"payload={REDACTED_SECRET}"
+    assert mask('  | "private_key": "secret-body-value"') == f"  | {REDACTED_SECRET}"
+    assert "secret-body-value" not in mask(repr(service_account))
+
+    # Order of with_line_forms() and with_base64_forms() does not change the registry.
+    assert redactor.with_line_forms().has_same_registry(
+        SecretRedactor(service_account).with_line_forms().with_base64_forms()
+    )
+
+    # Explicitly registering a line fragment as a secret promotes it and encodes its base64 forms.
+    line_value = '"private_key": "secret-body-value"'
+    line_b64 = base64.b64encode(line_value.encode("utf-8")).decode("ascii")
+    assert redactor.with_line_forms().redact_text(line_b64) == line_b64
+    assert (
+        redactor.with_line_forms().with_secret(line_value).redact_text(line_b64) == REDACTED_SECRET
+    )

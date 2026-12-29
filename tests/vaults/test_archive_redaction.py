@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import io
 import json
@@ -38,11 +39,12 @@ def _archive(*members: tuple[tarfile.TarInfo, bytes], mode: str = "w") -> io.Byt
     return buffer
 
 
-def _redact(source: io.BytesIO, *secrets: str):
+def _redact(source: io.BytesIO, *secrets: str, redactor: SecretRedactor | None = None):
     """Return (redacted paths, {name: (header, content)}, the output's bytes)."""
 
     destination = io.BytesIO()
-    result = redact_tar_stream(source, destination, SecretRedactor(secrets or [SECRET]))
+    active = redactor if redactor is not None else SecretRedactor(secrets or [SECRET])
+    result = redact_tar_stream(source, destination, active)
     destination.seek(0)
     with tarfile.open(fileobj=destination, mode="r:") as archive:
         found = {}
@@ -309,3 +311,111 @@ def test_an_empty_redactor_copies_the_archive_unchanged():
 def test_a_redactor_is_required():
     with pytest.raises(TypeError):
         redact_tar_stream(_archive(), io.BytesIO(), [SECRET])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["std", "url"])
+@pytest.mark.parametrize("line", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("accents", ["NFC", "NFD"])
+def test_base64_forms_in_archive_text_files_and_spellings(monkeypatch, encode, line, accents):
+    secret = unicodedata.normalize("NFC", 'fake "é"?>\nsecond\\line')
+    variant = unicodedata.normalize(accents, f'fake "é"?>{line}second\\line')
+    raw = variant.encode("utf-8")
+    padded = encode(raw).decode("ascii")
+    unpadded = padded.rstrip("=")
+
+    redactor = SecretRedactor(secret).with_base64_forms()
+    plain = SecretRedactor(secret)
+
+    # Short reads split encoded forms across chunk boundaries.
+    monkeypatch.setattr("cayu.vaults.archives._READ_BYTES", 7)
+
+    # Alone (with and without padding) and at all three offsets inside longer values.
+    lines_out = [f"alone={padded}", f"unpadded={unpadded}"]
+    expected_inner = []
+    for offset in (0, 1, 2):
+        longer = encode(b"p" * offset + raw + b"!").decode("ascii")
+        start = (8 * offset + 5) // 6
+        end = (8 * (offset + len(raw))) // 6
+        expected_inner.append(longer[start:end])
+        lines_out.append(f"offset{offset}={longer}")
+    double_encoded = encode(padded.encode("ascii")).decode("ascii")
+    lines_out.append(f"double={double_encoded}")
+    body = ("\n".join(lines_out) + "\n").encode("utf-8")
+
+    redacted, found, output = _redact(_archive(_file("repo/notes.txt", body)), redactor=redactor)
+    assert redacted == ("repo/notes.txt",)
+    text = found["repo/notes.txt"][1].decode("utf-8")
+    assert f"alone={REDACTED_SECRET}" in text
+    assert f"unpadded={REDACTED_SECRET}" in text
+    for inner in expected_inner:
+        assert inner not in text
+        assert inner.encode("ascii") not in output
+    # Double-encoded stays untouched.
+    assert f"double={double_encoded}" in text
+
+    # Without with_base64_forms(), the archive is copied unchanged.
+    plain_redacted, plain_found, _ = _redact(
+        _archive(_file("repo/notes.txt", body)), redactor=plain
+    )
+    assert plain_redacted == ()
+    assert plain_found["repo/notes.txt"][1] == body
+
+
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["std", "url"])
+@pytest.mark.parametrize("offset", [0, 1, 2])
+def test_base64_form_in_binary_file_is_refused(encode, offset):
+    secret = "binary-secret?>?~value"
+    raw = secret.encode("utf-8")
+    encoded = (
+        encode(b"u" * offset + raw + b"!").decode("ascii")
+        if offset
+        else encode(raw).decode("ascii")
+    )
+    redactor = SecretRedactor(secret).with_base64_forms()
+    plain = SecretRedactor(secret)
+
+    for payload in (
+        b"\x00binary " + encoded.encode("ascii"),
+        b"\xff\xfe" + encoded.encode("ascii"),
+        encoded.encode("utf-16-le"),
+    ):
+        with pytest.raises(SecretInBinaryFileError) as raised:
+            _redact(_archive(_file("repo/blob.bin", payload)), redactor=redactor)
+        assert raised.value.path == "repo/blob.bin"
+        assert secret not in str(raised.value)
+        assert encoded not in str(raised.value)
+
+        # Without with_base64_forms(), the same binary file is kept unchanged.
+        redacted, found, _ = _redact(_archive(_file("repo/blob.bin", payload)), redactor=plain)
+        assert redacted == ()
+        assert found["repo/blob.bin"][1] == payload
+
+
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["std", "url"])
+def test_base64_form_in_archive_header_is_refused(encode):
+    secret = "header-secret?>?~value"
+    # Offset 2 inside a longer value (e.g. Basic auth) and alone without padding.
+    alone = encode(secret.encode("utf-8")).decode("ascii").rstrip("=")
+    embedded = encode(b"user:" + secret.encode("utf-8")).decode("ascii")
+    redactor = SecretRedactor(secret).with_base64_forms()
+    plain = SecretRedactor(secret)
+
+    for form in (alone, embedded):
+        members = (
+            _file(f"repo/{form}.txt", b"x"),
+            _file("link", type=tarfile.SYMTYPE, linkname=f"/home/{form}"),
+            _file("hard", type=tarfile.LNKTYPE, linkname=form),
+            _file("owner", b"x", uname=form),
+            _file("group", b"x", gname=form),
+        )
+        for member in members:
+            with pytest.raises(ValueError, match="holds a protected secret") as raised:
+                _redact(_archive(member), redactor=redactor)
+            assert secret not in str(raised.value)
+            assert form not in str(raised.value)
+
+        # Without with_base64_forms(), a header holding the encoded form passes unchanged.
+        redacted, _, _ = _redact(
+            _archive(_file("link", type=tarfile.SYMTYPE, linkname=f"/home/{form}")), redactor=plain
+        )
+        assert redacted == ()
