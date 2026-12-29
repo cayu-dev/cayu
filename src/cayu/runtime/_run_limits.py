@@ -5289,6 +5289,33 @@ class RunLimitController:
                 max_pages=10,
             )
 
+    async def _settlement_belongs_to_another_instance(
+        self, settlement: BudgetSettlementRecord, owner: Session
+    ) -> bool:
+        instance = settlement.event.payload.get("session_instance_id")
+        if not isinstance(instance, str) or not instance or instance == owner.instance_id:
+            return False
+        # The event alone cannot establish the incarnation. Only skip a row
+        # when the reservation independently identifies that other session.
+        record = await self._budget_ledger.load_reservation(settlement.reservation_id)
+        if type(record) is not BudgetReservationRecord:
+            return False
+        record = BudgetReservationRecord.model_validate(record.model_dump(mode="python"))
+        return (
+            record.reservation_id == settlement.reservation_id
+            and record.settlement_event_payload.get("session_instance_id") == instance
+            and record.status == settlement.reconciliation.status
+            and record.model_step_id == settlement.reconciliation.model_step_id
+            and record.model_attempt_id == settlement.reconciliation.model_attempt_id
+            and record.budget_limit_id == settlement.reconciliation.budget_limit_id
+            and record.reserved_amount == settlement.reconciliation.reserved_amount
+            and record.actual_amount == settlement.reconciliation.actual_amount
+            and record.reason == settlement.reconciliation.reason
+            and record.updated_at == settlement.reconciliation.settled_at
+            and record.billing_identity == settlement.reconciliation.billing_identity
+            and _budget_settlement_record(record, settlement.reconciliation) == settlement
+        )
+
     async def _recover_pending_budget_settlement_pages(
         self,
         *,
@@ -5325,7 +5352,9 @@ class RunLimitController:
                         owner = await self._session_store.load(settlement.session_id)
                     except KeyError:
                         owner = None
-                    if owner is None:
+                    if owner is None or await self._settlement_belongs_to_another_instance(
+                        settlement, owner
+                    ):
                         after = next_cursor
                         self._global_settlement_recovery_after = after
                         continue
