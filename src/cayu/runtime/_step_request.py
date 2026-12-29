@@ -106,6 +106,8 @@ def held_step_request(
     provider: ModelProvider,
     limits: Iterable[BudgetLimit],
     max_output_tokens: int | None = None,
+    *,
+    counted: tuple[int, int] | None = None,
 ) -> ModelRequest:
     """``request`` held to what ``limits`` reserve for a step, as it is sent and sized.
 
@@ -115,7 +117,7 @@ def held_step_request(
     """
 
     limits = tuple(limits)
-    request = bound_fork_cap_request(request, provider, limits)
+    request = bound_fork_cap_request(request, provider, limits, counted=counted)
     funded = reserved_output_tokens(limit.reservation for limit in limits)
     if max_output_tokens is not None and max_output_tokens > 0:
         funded = max_output_tokens if funded is None else min(funded, max_output_tokens)

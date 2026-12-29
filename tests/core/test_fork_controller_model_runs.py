@@ -1073,3 +1073,222 @@ def test_a_hosted_tool_agent_under_either_cap_is_refused_for_that_cap(session_st
     assert events[-1].type is EventType.SESSION_FAILED
     assert "its per-fork cap or its total" in str(events[-1].payload)
     assert len(provider.requests) == 1  # only the host's trunk
+
+
+def test_a_capped_fork_bounds_server_kept_response_ref_turns(session_store_case):
+    from tests.core.test_session_fork_overlays import durable_budget_ledger
+
+    from cayu import AgentSpec, CayuApp
+    from cayu.budgets import BudgetLimit, BudgetReservation
+    from cayu.evals.testing import ScriptedModelProvider
+    from cayu.fork_controllers import ForkController
+    from cayu.providers import ModelStreamEvent
+
+    def server_reply(
+        text: str,
+        *,
+        response_id: str | None = None,
+        input_tokens: int = 1_000,
+        output_tokens: int = 500,
+    ) -> list[ModelStreamEvent]:
+        payload: dict[str, object] = {
+            "finish_reason": "stop",
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+            },
+        }
+        if response_id is not None:
+            payload["provider_state"] = [
+                {"provider": "openai", "state": {"type": "response_ref", "id": response_id}}
+            ]
+        return [ModelStreamEvent.text_delta(text), ModelStreamEvent.completed(payload)]
+
+    def make_app(store, provider: ScriptedModelProvider) -> CayuApp:
+        toolset, _server = _controller_toolset()
+        app = CayuApp(
+            session_store=store,
+            enable_logging=False,
+            budget_ledger=durable_budget_ledger(store),
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name=HOST_AGENT, model="gpt-6-luna", system_prompt="Close the books.")
+        )
+        app.enroll_fork_controller(
+            ForkController(
+                name=CONTROLLER,
+                subjects=(SUBJECT,),
+                agents=(HOST_AGENT,),
+                mcp_toolsets=(toolset,),
+                allow_model_runs=True,
+                fork_budget_limit=BudgetLimit.usd(
+                    "100",
+                    reservation=BudgetReservation(max_input_tokens=10_000, max_output_tokens=8_000),
+                ),
+            )
+        )
+        return app
+
+    async def scenario(store):
+        # Case A: Step 1 uses 1,000 + 4,000 = 5,000 tokens (fits <= 10,000 on Step 2),
+        # and Step 2 uses 5,200 + 1,000 = 6,200 tokens (fits <= 10,000 on Step 3).
+        provider_fits = ScriptedModelProvider(
+            [
+                server_reply("trunk done"),
+                server_reply(
+                    "step 1", response_id="resp_fit_1", input_tokens=1_000, output_tokens=4_000
+                ),
+                server_reply(
+                    "step 2", response_id="resp_fit_2", input_tokens=5_200, output_tokens=1_000
+                ),
+                server_reply(
+                    "step 3", response_id="resp_fit_3", input_tokens=6_500, output_tokens=200
+                ),
+            ],
+            name="openai",
+        )
+        app_fits = make_app(store, provider_fits)
+        await _run_trunk(app_fits)
+        controller_fits = app_fits.fork_controller_access(SUBJECT)
+        await _drain(controller_fits.fork(_fork_request("fork-fits")))
+        step1_fits = await _drain(controller_fits.resume(_invocation("fork-fits")))
+        step2_fits = await _drain(controller_fits.resume(_invocation("fork-fits")))
+        step3_fits = await _drain(controller_fits.resume(_invocation("fork-fits")))
+
+        # Case B: Step 1 uses 4,000 + 7,000 = 11,000 tokens (> 10,000 cap on Step 2).
+        provider_exceeds = ScriptedModelProvider(
+            [
+                server_reply(
+                    "step 1", response_id="resp_big_1", input_tokens=4_000, output_tokens=7_000
+                ),
+                server_reply("never dispatched", response_id="resp_big_2"),
+            ],
+            name="openai",
+        )
+        app_exceeds = make_app(store, provider_exceeds)
+        controller_exceeds = app_exceeds.fork_controller_access(SUBJECT)
+        await _drain(controller_exceeds.fork(_fork_request("fork-exceeds")))
+        step1_exceeds = await _drain(controller_exceeds.resume(_invocation("fork-exceeds")))
+        step2_exceeds = await _drain(controller_exceeds.resume(_invocation("fork-exceeds")))
+
+        # Case C: Parent trunk already has a server response_ref; Step 1 of the fork has no
+        # own MODEL_COMPLETED count and must fall back to context_window (> 10,000) -> refused.
+        provider_inherited = ScriptedModelProvider(
+            [
+                server_reply(
+                    "trunk kept", response_id="resp_trunk_1", input_tokens=500, output_tokens=500
+                ),
+                server_reply("never dispatched"),
+            ],
+            name="openai",
+        )
+        app_inherited = make_app(store, provider_inherited)
+        await _drain(
+            app_inherited.run(
+                RunRequest(
+                    agent_name=HOST_AGENT,
+                    session_id="trunk-kept",
+                    messages=[Message.text("user", "Run close.")],
+                )
+            )
+        )
+        controller_inherited = app_inherited.fork_controller_access(SUBJECT)
+        await _drain(
+            controller_inherited.fork(
+                _fork_request("fork-inherited", source_session_id="trunk-kept")
+            )
+        )
+        inherited_events = await _drain(controller_inherited.resume(_invocation("fork-inherited")))
+
+        return (
+            step1_fits,
+            step2_fits,
+            step3_fits,
+            len(provider_fits.requests),
+            step1_exceeds,
+            step2_exceeds,
+            len(provider_exceeds.requests),
+            inherited_events,
+            len(provider_inherited.requests),
+        )
+
+    (
+        step1_fits,
+        step2_fits,
+        step3_fits,
+        fits_calls,
+        step1_exceeds,
+        step2_exceeds,
+        exceeds_calls,
+        inherited_events,
+        inherited_calls,
+    ) = _in_store(session_store_case, scenario)
+    assert step1_fits[-1].type is EventType.SESSION_COMPLETED
+    assert step2_fits[-1].type is EventType.SESSION_COMPLETED
+    assert step3_fits[-1].type is EventType.SESSION_COMPLETED
+    assert fits_calls == 4
+    assert step1_exceeds[-1].type is EventType.SESSION_COMPLETED
+    assert step2_exceeds[-1].type is EventType.SESSION_FAILED
+    assert step2_exceeds[-1].payload["error_type"] == "ForkCapRequestRefused"
+    assert "may use up to" in step2_exceeds[-1].payload["error"]
+    assert exceeds_calls == 1
+    assert inherited_events[-1].type is EventType.SESSION_FAILED
+    assert inherited_events[-1].payload["error_type"] == "ForkCapRequestRefused"
+    assert "may use up to" in inherited_events[-1].payload["error"]
+    assert inherited_calls == 1
+
+
+def test_a_capped_fork_does_not_treat_unreported_input_tokens_as_free_prefix(session_store_case):
+    from tests.core.test_session_fork_overlays import FAKE_PRICES
+
+    from cayu.budgets import BudgetLimit, BudgetReservation
+    from cayu.providers import ModelStreamEvent
+
+    def reply_without_input_tokens(text: str) -> list[ModelStreamEvent]:
+        return [
+            ModelStreamEvent.text_delta(text),
+            ModelStreamEvent.completed({"finish_reason": "stop", "usage": {"output_tokens": 100}}),
+        ]
+
+    async def scenario(store):
+        toolset, _server = _controller_toolset()
+        provider = ScriptedProvider(
+            [
+                _completed("closed"),
+                reply_without_input_tokens("step 1"),
+                _completed("never dispatched"),
+            ]
+        )
+        cap = BudgetLimit.usd(
+            "100",
+            pricing=FAKE_PRICES,
+            reservation=BudgetReservation(max_input_tokens=10_000, max_output_tokens=500),
+        )
+        app, _journal = _host_app(store, provider, toolset=toolset, budget_limit=cap)
+        await _run_trunk(app)
+        controller = app.fork_controller_access(SUBJECT)
+        await _drain(controller.fork(_fork_request(CHILD)))
+        # Turn 1 (~5,500 bytes) fits under 10,000 and reports only {"output_tokens": 100},
+        # which normalizes to input_tokens=0.
+        step1 = await _drain(
+            controller.resume(
+                ResumeRequest(session_id=CHILD, messages=[Message.text("user", "a" * 5_500)])
+            )
+        )
+        # Turn 2 adds ~6,000 bytes: combined request > 10,000, while tail + 100 < 10,000.
+        # Unreported input_tokens=0 must not make Turn 1's prefix free.
+        step2 = await _drain(
+            controller.resume(
+                ResumeRequest(session_id=CHILD, messages=[Message.text("user", "b" * 6_000)])
+            )
+        )
+        return step1, step2, len(provider.requests)
+
+    step1, step2, calls = _in_store(session_store_case, scenario)
+    assert step1[-1].type is EventType.SESSION_COMPLETED
+    assert step2[-1].type is EventType.SESSION_FAILED
+    assert step2[-1].payload["error_type"] == "ForkCapRequestRefused"
+    assert "may use up to" in step2[-1].payload["error"]
+    assert calls == 2  # trunk + step 1 only; step 2 never dispatched

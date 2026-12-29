@@ -30,7 +30,15 @@ from cayu.budgets.base import (
     _is_reserved_session_cap,
     fork_controller_total_owner,
 )
-from cayu.messages import FilePart, PeerContentPart, ProviderStatePart, ToolResultPart
+from cayu.context.base import ContextUsageState, _counted_prefix, context_input_coverage
+from cayu.messages import (
+    FilePart,
+    Message,
+    MessageRole,
+    PeerContentPart,
+    ProviderStatePart,
+    ToolResultPart,
+)
 from cayu.providers.base import ModelProvider, ModelRequest
 
 
@@ -104,15 +112,20 @@ def _service_runs_tools(request: ModelRequest, provider: ModelProvider) -> bool:
     return bool(request.hosted_tools) or _sends(request, provider, _SERVICE_TOOL_OPTIONS)
 
 
-def request_input_token_upper_bound(request: ModelRequest, provider: ModelProvider) -> int | None:
-    """An upper bound on the request's input tokens, or ``None`` when bytes cannot bound it."""
-
+def _request_input_bytes_bound(
+    request: ModelRequest,
+    provider: ModelProvider,
+    *,
+    allow_provider_kept: bool = False,
+) -> int | None:
     if request.options.get(RESOLVED_FILE_ATTACHMENTS_OPTION):
         return None
     if _service_runs_tools(request, provider):
         # A provider-hosted tool adds results the request's bytes can't bound.
         return None
     if _sends(request, provider, _NAMED_INPUT_OPTIONS):
+        return None
+    if not allow_provider_kept and _provider_keeps(request):
         return None
     for message in request.messages:
         for part in message.content:
@@ -132,6 +145,113 @@ def request_input_token_upper_bound(request: ModelRequest, provider: ModelProvid
         return None
 
 
+def request_input_token_upper_bound(request: ModelRequest, provider: ModelProvider) -> int | None:
+    """An upper bound on the request's input tokens, or ``None`` when bytes cannot bound it."""
+
+    return _request_input_bytes_bound(request, provider, allow_provider_kept=False)
+
+
+def _sized_input_tokens(
+    request: ModelRequest,
+    provider: ModelProvider,
+    counted: tuple[int, int] | None = None,
+) -> int | None:
+    sized = request_input_token_upper_bound(request, provider)
+    if counted is not None:
+        tokens, count = counted
+        if tokens > 0 and 0 <= count <= len(request.messages):
+            tail = request.messages[count:]
+            if not _provider_keeps(request) or _single_leading_assistant_response_ref(tail):
+                rest = request.model_copy(update={"messages": tail})
+                rest_size = _request_input_bytes_bound(rest, provider, allow_provider_kept=True)
+                if rest_size is not None:
+                    counted_size = tokens + rest_size
+                    sized = counted_size if sized is None else min(sized, counted_size)
+    return sized
+
+
+def _counted_messages_prefix(
+    usage: ContextUsageState,
+    messages: list[Message],
+    *,
+    provider_name: str,
+    model: str,
+) -> tuple[int, int] | None:
+    counted = _counted_prefix(
+        usage,
+        messages,
+        provider_name=provider_name,
+        model=model,
+    )
+    if counted is not None:
+        return counted
+    coverage = usage.input_coverage
+    if (
+        usage.last_input_tokens is None
+        or coverage is None
+        or usage.last_provider_name != provider_name
+        or usage.last_requested_model != model
+    ):
+        return None
+    # A fork overlay is rebuilt after the selected history on every step and never
+    # transcribed, so on later steps it shifts behind the new turn's messages.
+    if coverage.message_count < 1 or len(messages) <= coverage.message_count:
+        return None
+    prefix_len = coverage.message_count - 1
+    prefix = messages[:prefix_len]
+    trailing_indices = (-1,) if len(messages) == coverage.message_count + 1 else (-1, -2)
+    for index in trailing_indices:
+        candidate = [*prefix, messages[index]]
+        if (
+            context_input_coverage(candidate, transcript_cursor=coverage.transcript_cursor)
+            == coverage
+        ):
+            return (usage.last_input_tokens, prefix_len)
+    return None
+
+
+def counted_input_prefix(
+    usage: ContextUsageState,
+    request: ModelRequest,
+    *,
+    provider_name: str,
+    model: str,
+) -> tuple[int, int] | None:
+    """The provider's counted prefix ``(tokens, count)`` for ``request``, including its answer.
+
+    Returns ``None`` unless ``usage`` reports a positive input count covering an exact prefix
+    of ``request.messages`` for ``provider_name`` and ``model`` (allowing a single trailing
+    layer, such as a fork overlay, that shifted behind the new turn). When ``request`` carries
+    provider-kept ``response_ref`` state, ``usage.last_output_tokens`` must also be positive
+    and the tail must carry only a single leading assistant ``response_ref``.
+    """
+
+    counted = _counted_messages_prefix(
+        usage,
+        request.messages,
+        provider_name=provider_name,
+        model=model,
+    )
+    if counted is None:
+        return None
+    tokens, count = counted
+    # Usage normalization fills in 0 for an omitted counter on generic providers, so a
+    # non-positive count does not prove the prefix was actually measured.
+    if tokens <= 0:
+        return None
+    tail = request.messages[count:]
+    if _provider_keeps(request):
+        if (
+            usage.last_output_tokens is None
+            or usage.last_output_tokens <= 0
+            or not _single_leading_assistant_response_ref(tail)
+        ):
+            return None
+        return (tokens + usage.last_output_tokens, count)
+    # The answer comes back as input; include its reported count when available.
+    return (tokens + (usage.last_output_tokens or 0), count)
+
+
 def _option_path(provider: ModelProvider) -> tuple[str, ...]:
     path = provider.output_token_option_path()
     if path is None:
@@ -143,11 +263,23 @@ def _option_path(provider: ModelProvider) -> tuple[str, ...]:
 
 
 def _require_input_within(
-    request: ModelRequest, provider: ModelProvider, max_input_tokens: int
+    request: ModelRequest,
+    provider: ModelProvider,
+    max_input_tokens: int,
+    counted: tuple[int, int] | None = None,
 ) -> None:
-    bound = request_input_token_upper_bound(request, provider)
-    if bound is None and not _service_runs_tools(request, provider):
-        bound = _context_window(provider, request.model)
+    if _service_runs_tools(request, provider):
+        bound = None
+    else:
+        bound = request_input_token_upper_bound(request, provider)
+        if bound is None:
+            sized = (
+                _sized_input_tokens(request, provider, counted)
+                if _provider_keeps(request)
+                else None
+            )
+            window = _context_window(provider, request.model)
+            bound = min((size for size in (sized, window) if size is not None), default=None)
     if bound is None:
         raise ForkCapRequestRefused(
             "A request with hosted tools, or with files or other input its size can't bound "
@@ -170,7 +302,11 @@ def _context_window(provider: ModelProvider, model: str) -> int | None:
 
 
 def bound_fork_cap_request(
-    request: ModelRequest, provider: ModelProvider, limits: Iterable[BudgetLimit]
+    request: ModelRequest,
+    provider: ModelProvider,
+    limits: Iterable[BudgetLimit],
+    *,
+    counted: tuple[int, int] | None = None,
 ) -> ModelRequest:
     """Clamp output to the reservation and refuse input that may not fit it."""
 
@@ -179,7 +315,7 @@ def bound_fork_cap_request(
         return request
     max_input_tokens, max_output_tokens = reserved
     path = _option_path(provider)
-    _require_input_within(request, provider, max_input_tokens)
+    _require_input_within(request, provider, max_input_tokens, counted)
     return _clamp_output_tokens(request, path, max_output_tokens)
 
 
@@ -217,14 +353,7 @@ async def call_size(
             else served.resolve(provider_name=provider_name, model=request.model)
         )
     window = None if info is None else info.context_window
-    sized = None if _provider_keeps(request) else request_input_token_upper_bound(request, provider)
-    if counted is not None:
-        tokens, count = counted
-        rest = request.model_copy(update={"messages": request.messages[count:]})
-        rest_size = request_input_token_upper_bound(rest, provider)
-        if rest_size is not None:
-            counted_size = tokens + rest_size
-            sized = counted_size if sized is None else min(sized, counted_size)
+    sized = _sized_input_tokens(request, provider, counted)
     max_input_tokens = min((size for size in (sized, window) if size is not None), default=None)
     if max_input_tokens is None:
         raise CallSizeUnknown(
@@ -248,13 +377,32 @@ async def call_size(
     )
 
 
+def _response_ref_count(message: Message) -> int:
+    return sum(
+        1
+        for part in message.content
+        if isinstance(part, ProviderStatePart) and part.state.get("type") == "response_ref"
+    )
+
+
+def _has_provider_kept_state(messages: Iterable[Message]) -> bool:
+    return any(_response_ref_count(message) > 0 for message in messages)
+
+
 def _provider_keeps(request: ModelRequest) -> bool:
     """Whether the provider adds earlier turns it kept, which aren't in the request's bytes."""
 
-    return any(
-        isinstance(part, ProviderStatePart) and part.state.get("type") == "response_ref"
-        for message in request.messages
-        for part in message.content
+    return _has_provider_kept_state(request.messages)
+
+
+def _single_leading_assistant_response_ref(messages: list[Message]) -> bool:
+    """Whether ``messages`` has one ``response_ref`` on its leading assistant reply only."""
+
+    return (
+        bool(messages)
+        and messages[0].role is MessageRole.ASSISTANT
+        and _response_ref_count(messages[0]) == 1
+        and not _has_provider_kept_state(messages[1:])
     )
 
 
@@ -377,7 +525,11 @@ def _clamp_output_tokens(
 
 
 def require_fork_cap_request(
-    request: ModelRequest, provider: ModelProvider, limits: Iterable[BudgetLimit]
+    request: ModelRequest,
+    provider: ModelProvider,
+    limits: Iterable[BudgetLimit],
+    *,
+    counted: tuple[int, int] | None = None,
 ) -> None:
     """Refuse a request someone else built that may exceed the reservation.
 
@@ -390,7 +542,7 @@ def require_fork_cap_request(
         return
     max_input_tokens, max_output_tokens = reserved
     path = _option_path(provider)
-    _require_input_within(request, provider, max_input_tokens)
+    _require_input_within(request, provider, max_input_tokens, counted)
     value: Any = request.options
     for key in path:
         value = value.get(key) if isinstance(value, dict) else None

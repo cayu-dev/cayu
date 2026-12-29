@@ -84,7 +84,6 @@ from cayu.context.base import (
     _context_recall_telemetry_publisher_scope,
     _context_secret_redactor_scope,
     _ContextCountAuthorityError,
-    _counted_prefix,
     _defer_billing_identity_cancellation_scope,
     _file_attachments_in_part,
     _strip_old_file_attachments,
@@ -224,7 +223,10 @@ from cayu.runtime._environment_exposure import (
 )
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._fork_cap_requests import (
+    _provider_keeps,
     call_size,
+    counted_input_prefix,
+    fork_cap_reservation,
     reserved_output_tokens,
 )
 from cayu.runtime._invocation_lifecycle import InvocationContext
@@ -1662,11 +1664,20 @@ class ModelStepExecutor:
         # capped fork's reservation: output clamped, oversized input refused.
         # It also reserves against the step's budget limits, so its output stays
         # within what those reservations price.
+        fork_limits = await self._run_limit_controller.fork_lineage_budget_limits(session)
         model_request = held_step_request(
             model_request,
             provider,
-            await self._run_limit_controller.fork_lineage_budget_limits(session),
+            fork_limits,
             reserved_output_tokens,
+            counted=await _counted_for_fork_cap(
+                session_store=self._session_store,
+                session_id=session.id,
+                request=model_request,
+                provider=provider,
+                limits=fork_limits,
+                provider_name=registered_provider.name,
+            ),
         )
         provider_effect_observed = prior_provider_effect_observed
         if context_overflow is not None:
@@ -3754,10 +3765,23 @@ class ModelStepRun:
     ) -> AsyncIterator[tuple[Event | None, ModelStepFlowOutcome | None]]:
         model_step_identity = copy_model_step_identity(model_step_identity)
         # Bound the request before the step reserves against a fork's cap.
+        step_usage_cache: list[ContextUsageState] = []
+        fork_limits = await self._executor._run_limit_controller.fork_lineage_budget_limits(
+            self._session
+        )
         model_request = held_step_request(
             model_request,
             self._request_provider,
-            await self._executor._run_limit_controller.fork_lineage_budget_limits(self._session),
+            fork_limits,
+            counted=await _counted_for_fork_cap(
+                session_store=self._executor._session_store,
+                session_id=self._session.id,
+                request=model_request,
+                provider=self._request_provider,
+                limits=fork_limits,
+                provider_name=self._request_registered_provider.name,
+                usage_cache=step_usage_cache,
+            ),
         )
         if (
             targeted_tool_grants is None
@@ -3900,21 +3924,35 @@ class ModelStepRun:
         step_reserved_output_tokens = reserved_output_tokens(
             limit.reservation for limit in step_limits
         )
-        model_request = held_step_request(model_request, self._request_provider, step_limits)
+        model_request = held_step_request(
+            model_request,
+            self._request_provider,
+            step_limits,
+            counted=await _counted_for_fork_cap(
+                session_store=self._executor._session_store,
+                session_id=self._session.id,
+                request=model_request,
+                provider=self._request_provider,
+                limits=step_limits,
+                provider_name=self._request_registered_provider.name,
+                usage_cache=step_usage_cache,
+            ),
+        )
 
         async def size_of_call(request: ModelRequest) -> BudgetReservation:
-            usage = await _context_usage_state_for_session(
-                session_store=self._executor._session_store, session_id=self._session.id
-            )
-            counted = _counted_prefix(
+            if step_usage_cache:
+                usage = step_usage_cache[0]
+            else:
+                usage = await _context_usage_state_for_session(
+                    session_store=self._executor._session_store, session_id=self._session.id
+                )
+                step_usage_cache.append(usage)
+            counted = counted_input_prefix(
                 usage,
-                request.messages,
+                request,
                 provider_name=self._request_registered_provider.name,
                 model=request.model,
             )
-            if counted is not None:
-                # The answer comes back as input, also the part only the provider keeps.
-                counted = (counted[0] + (usage.last_output_tokens or 0), counted[1])
             return await call_size(
                 self._request_provider,
                 self._request_provider.billing_provider_name
@@ -6424,6 +6462,35 @@ async def _context_usage_state_for_session(
                 return _context_usage_state_from_model_completed_event(record.event)
         before_sequence = records[-1].sequence
         page_size = _CONTEXT_USAGE_AUXILIARY_PAGE_SIZE
+
+
+async def _counted_for_fork_cap(
+    *,
+    session_store: SessionStore,
+    session_id: str,
+    request: ModelRequest,
+    provider: ModelProvider,
+    limits: Iterable[BudgetLimit],
+    provider_name: str,
+    usage_cache: list[ContextUsageState] | None = None,
+) -> tuple[int, int] | None:
+    if fork_cap_reservation(limits) is None or not _provider_keeps(request):
+        return None
+    if usage_cache is not None and usage_cache:
+        usage = usage_cache[0]
+    else:
+        usage = await _context_usage_state_for_session(
+            session_store=session_store,
+            session_id=session_id,
+        )
+        if usage_cache is not None:
+            usage_cache.append(usage)
+    return counted_input_prefix(
+        usage,
+        request,
+        provider_name=provider_name,
+        model=request.model,
+    )
 
 
 def _context_usage_state_from_model_completed_event(event: Event) -> ContextUsageState:
