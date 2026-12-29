@@ -742,7 +742,7 @@ async def test_dispatch_worker_transfers_pending_ack_owner(store, monkeypatch, w
                 reconcile_terminal_receipts=False,
                 reclaim_expired_leases=False,
             ),
-            5,
+            30,
         )
     pending = next(
         item

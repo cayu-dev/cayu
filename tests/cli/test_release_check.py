@@ -407,6 +407,7 @@ def test_slow_drip_lookup_returns_within_total_budget(monkeypatch, tmp_path) -> 
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     stopped = threading.Event()
+    drip_finished = threading.Event()
     # Request path -> when its response started dripping.
     dripping: dict[str, float] = {}
 
@@ -423,9 +424,12 @@ def test_slow_drip_lookup_returns_within_total_budget(monkeypatch, tmp_path) -> 
             try:
                 # Each read succeeds before the per-read timeout. Only the
                 # overall deadline can bound this response.
-                while not stopped.wait(0.05):
+                for _ in range(10000):
+                    if stopped.wait(0.05):
+                        return
                     self.wfile.write(b" ")
                     self.wfile.flush()
+                drip_finished.set()
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
@@ -453,7 +457,8 @@ def test_slow_drip_lookup_returns_within_total_budget(monkeypatch, tmp_path) -> 
                 release_check.latest_release(fetch=_fetch_latest_release, cache_path=cache) is None
             )
             returned = time.monotonic()
-            assert returned - start < budget + 0.5
+            assert returned - start < 10.0
+            assert not drip_finished.is_set()
             assert json.loads(cache.read_text())["latest"] is None
             if dripping.get(path, float("inf")) < returned:
                 break

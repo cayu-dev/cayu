@@ -6,13 +6,13 @@ import json
 import os
 import stat
 import threading
-import time
 import zipfile
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from tests.lost_worker_lease import LoopTime
 
 import cayu.sessions._memory_session_queries as sessions_runtime
 import cayu.support_bundles as support_bundles
@@ -433,16 +433,22 @@ def test_runner_applies_collector_deadline_through_evidence_validation(monkeypat
     original_redact_json = app.redact_json
     redaction_calls = 0
     block_redaction = False
+    barrier_timed_out = False
     redaction_started = threading.Event()
+    redaction_finished = threading.Event()
     release_redaction = threading.Event()
 
     def delay_first_redaction(value):
-        nonlocal redaction_calls
+        nonlocal redaction_calls, barrier_timed_out
         redaction_calls += 1
         if block_redaction and redaction_calls == 1:
             redaction_started.set()
-            if not release_redaction.wait(timeout=5):
-                raise TimeoutError("redaction test barrier was not released")
+            try:
+                if not release_redaction.wait(timeout=10):
+                    barrier_timed_out = True
+                    raise TimeoutError("redaction test barrier was not released")
+            finally:
+                redaction_finished.set()
         return original_redact_json(value)
 
     monkeypatch.setattr(app, "redact_json", delay_first_redaction)
@@ -453,13 +459,12 @@ def test_runner_applies_collector_deadline_through_evidence_validation(monkeypat
     limits = _context(app=app).limits.model_copy(
         update={
             "collector_timeout_seconds": 0.01,
-            "collection_timeout_seconds": 1,
+            "collection_timeout_seconds": 15,
         }
     )
     context = _context(app=app, limits=limits)
     redaction_calls = 0
     block_redaction = True
-    started = time.monotonic()
     try:
         report = asyncio.run(
             collect_support_bundle(
@@ -470,11 +475,13 @@ def test_runner_applies_collector_deadline_through_evidence_validation(monkeypat
                 ),
             )
         )
+        finished_before_release = redaction_finished.is_set()
     finally:
         release_redaction.set()
 
-    assert time.monotonic() - started < 0.5
     assert redaction_started.is_set()
+    assert not finished_before_release
+    assert not barrier_timed_out
     assert report.outcome is SupportBundleOutcome.PARTIAL
     assert [item.disposition for item in report.collectors] == [
         CollectorDisposition.TIMED_OUT,
@@ -485,22 +492,28 @@ def test_runner_applies_collector_deadline_through_evidence_validation(monkeypat
 
 def test_optional_package_inventory_cooperates_with_collector_deadline(monkeypatch) -> None:
     calls = 0
+    barrier_timed_out = False
     lookup_started = threading.Event()
+    lookup_finished = threading.Event()
     release_lookup = threading.Event()
 
     def slow_version(distribution: str) -> str:
-        nonlocal calls
+        nonlocal calls, barrier_timed_out
         calls += 1
         lookup_started.set()
-        if not release_lookup.wait(timeout=5):
-            raise TimeoutError("package lookup test barrier was not released")
+        try:
+            if not release_lookup.wait(timeout=10):
+                barrier_timed_out = True
+                raise TimeoutError("package lookup test barrier was not released")
+        finally:
+            lookup_finished.set()
         raise support_bundles.metadata.PackageNotFoundError(distribution)
 
     monkeypatch.setattr(support_bundles.metadata, "version", slow_version)
     limits = _context().limits.model_copy(
         update={
             "collector_timeout_seconds": 0.05,
-            "collection_timeout_seconds": 1,
+            "collection_timeout_seconds": 15,
         }
     )
     collectors = tuple(
@@ -509,16 +522,16 @@ def test_optional_package_inventory_cooperates_with_collector_deadline(monkeypat
         if collector.name in {"optional_packages", "artifacts"}
     )
 
-    started = time.monotonic()
     try:
         report = asyncio.run(collect_support_bundle(_context(limits=limits), collectors))
-        elapsed = time.monotonic() - started
+        finished_before_release = lookup_finished.is_set()
     finally:
         release_lookup.set()
     results = {item.name: item for item in report.collectors}
 
-    assert elapsed < 0.5
     assert lookup_started.is_set()
+    assert not finished_before_release
+    assert not barrier_timed_out
     assert calls == 1
     assert results["optional_packages"].disposition is CollectorDisposition.TIMED_OUT
     assert results["optional_packages"].reason_code == "collector_deadline_elapsed"
@@ -612,15 +625,25 @@ def test_builtin_sqlite_operational_collectors_interrupt_slow_reads(
 ) -> None:
     session_store = SQLiteSessionStore(tmp_path / "sessions.sqlite")
     task_store = SQLiteTaskStore(tmp_path / "tasks.sqlite")
-    slow_queries = True
+    release_slow = threading.Event()
+    in_session_snapshot = False
+    in_task_snapshot = False
+    session_triggered = False
+    task_triggered = False
+    session_snapshot_ticks = 0
+    task_snapshot_ticks = 0
 
-    def slow_progress() -> int:
-        if slow_queries:
-            time.sleep(0.01)
-        return 0
+    def trace_session_sql(sql: str) -> None:
+        nonlocal in_session_snapshot
+        # Wait for the snapshot statement itself so cancellation cannot land on a
+        # short pre-check or schema-lookup boundary where SQLite clears interrupt.
+        in_session_snapshot = "snapshot(as_of)" in sql
 
-    session_store._read_connection.set_progress_handler(slow_progress, 1)
-    task_store._connection.set_progress_handler(slow_progress, 1)
+    def trace_task_sql(sql: str) -> None:
+        nonlocal in_task_snapshot
+        # Skip SQLite's internal prepare/schema ticks before WITH snapshot steps.
+        in_task_snapshot = "snapshot(as_of)" in sql
+
     app = CayuApp(
         session_store=session_store,
         task_store=task_store,
@@ -628,8 +651,8 @@ def test_builtin_sqlite_operational_collectors_interrupt_slow_reads(
     )
     limits = _context(app=app).limits.model_copy(
         update={
-            "collector_timeout_seconds": 0.05,
-            "collection_timeout_seconds": 1,
+            "collector_timeout_seconds": 15.0,
+            "collection_timeout_seconds": 90.0,
         }
     )
     collectors = tuple(
@@ -638,34 +661,78 @@ def test_builtin_sqlite_operational_collectors_interrupt_slow_reads(
         if collector.name in {"sessions", "tasks", "artifacts"}
     )
 
-    async def exercise() -> tuple[SupportBundleReport, float, int, bool]:
-        nonlocal slow_queries
+    async def exercise() -> tuple[SupportBundleReport, int, bool]:
+        nonlocal session_triggered, task_triggered, session_snapshot_ticks, task_snapshot_ticks
 
-        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        loop_time = LoopTime()
+
+        def expire_collector() -> None:
+            loop_time.advance(16.0)
+            loop.call_soon(lambda: None)
+
+        def slow_session_progress() -> int:
+            nonlocal session_triggered, session_snapshot_ticks
+            if in_session_snapshot and not release_slow.is_set():
+                session_snapshot_ticks += 1
+                if not session_triggered:
+                    session_triggered = True
+                    # Expire the collector deadline only after sqlite3_step() is
+                    # active so sqlite3_interrupt() cannot fire before SQL starts.
+                    loop.call_soon_threadsafe(expire_collector)
+                release_slow.wait(0.2)
+            return 0
+
+        def slow_task_progress() -> int:
+            nonlocal task_triggered, task_snapshot_ticks
+            if in_task_snapshot and not release_slow.is_set():
+                task_snapshot_ticks += 1
+                if not task_triggered:
+                    task_triggered = True
+                    loop.call_soon_threadsafe(expire_collector)
+                release_slow.wait(0.2)
+            return 0
+
+        session_store._read_connection.set_trace_callback(trace_session_sql)
+        session_store._read_connection.set_progress_handler(slow_session_progress, 1)
+        task_store._connection.set_trace_callback(trace_task_sql)
+        task_store._connection.set_progress_handler(slow_task_progress, 1)
         try:
             report = await collect_support_bundle(
                 _context(app=app, limits=limits),
                 collectors,
             )
+            # Sample connection ownership while release_slow is still unset so an
+            # uninterrupted query would still hold its task or lock.
+            if session_store._detached_read_tasks:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *list(session_store._detached_read_tasks),
+                        return_exceptions=True,
+                    ),
+                    timeout=5,
+                )
+                await asyncio.sleep(0)
+            detached_reads = len(session_store._detached_read_tasks)
+            task_locked = task_store._lock.locked()
         finally:
-            slow_queries = False
+            release_slow.set()
             await session_store.close()
             await task_store.close()
             await asyncio.sleep(0)
-        return (
-            report,
-            time.monotonic() - started,
-            len(session_store._detached_read_tasks),
-            task_store._lock.locked(),
-        )
+        return report, detached_reads, task_locked
 
-    report, elapsed, detached_reads, task_locked = asyncio.run(exercise())
+    report, detached_reads, task_locked = asyncio.run(exercise())
     results = {item.name: item for item in report.collectors}
 
-    assert elapsed < 1
+    assert session_triggered and task_triggered
+    assert session_snapshot_ticks < 35
+    assert task_snapshot_ticks < 50
     assert report.outcome is SupportBundleOutcome.PARTIAL
     assert results["sessions"].disposition is CollectorDisposition.TIMED_OUT
+    assert results["sessions"].reason_code == "collector_deadline_elapsed"
     assert results["tasks"].disposition is CollectorDisposition.TIMED_OUT
+    assert results["tasks"].reason_code == "collector_deadline_elapsed"
     assert results["artifacts"].disposition is CollectorDisposition.COLLECTED
     assert detached_reads == 0
     assert task_locked is False

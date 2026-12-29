@@ -226,7 +226,7 @@ def test_a_stop_closes_the_round_that_waits_on_a_subagent(stores, backend, gate)
             wait = await _wait_on_child(app, store, gate=gate)
             before = await _parent(store)
             [stop] = [e for e in await _stop(other) if e.type is EventType.SESSION_INTERRUPTED]
-            await other.drain_background_interruptions(timeout_s=10)
+            await other.drain_background_interruptions(timeout_s=30)
             stopped = await _parent(store)
             _assert_closed(stopped, gate=gate, child_session_id=wait["child_session_id"])
             added = [event.type for event in stopped["events"][len(before["events"]) :]]
@@ -355,7 +355,7 @@ def test_recovery_closes_a_round_that_outlived_its_interaction(
         try:
             wait = await _wait_on_child(app, store, gate=gate)
             await _stop_and_leave_the_round(app, monkeypatch)
-            await app.drain_background_interruptions(timeout_s=10)
+            await app.drain_background_interruptions(timeout_s=30)
             broken = await _parent(store)
             assert "foreground_child_wait" in broken["round"]
             assert broken["events"][-2].type is EventType.INTERACTION_INTERRUPTED
@@ -452,7 +452,7 @@ def test_a_second_recovery_finishes_one_that_was_lost(
                 message = [Message.text("user", "held message")]
                 await _collect(app.resume(ResumeRequest(session_id="parent", messages=message)))
             await _stop_and_leave_the_round(app, monkeypatch)
-            await app.drain_background_interruptions(timeout_s=10)
+            await app.drain_background_interruptions(timeout_s=30)
 
             async def lose(*_args, **_kwargs):
                 raise RuntimeError("process lost")
@@ -508,7 +508,7 @@ def test_a_stop_keeps_the_result_of_a_subagent_that_had_finished(
                     },
                 )
             await _stop(other)
-            await other.drain_background_interruptions(timeout_s=10)
+            await other.drain_background_interruptions(timeout_s=30)
             stopped = await _parent(store)
             assert stopped["status"] is SessionStatus.INTERRUPTED and not stopped["round"]
             result = _results(stopped["transcript"])["spawn"]
@@ -580,7 +580,7 @@ def test_a_stop_while_the_subagents_result_is_delivered(stores, backend, gate, m
             await asyncio.wait_for(stopping, 30)
             provider.release.set()
             await asyncio.wait_for(asyncio.gather(answering, return_exceptions=True), 30)
-            await app.drain_background_interruptions(timeout_s=10)
+            await app.drain_background_interruptions(timeout_s=30)
             stopped = await _parent(store)
             assert stopped["status"] is SessionStatus.INTERRUPTED
             assert not stopped["round"] - {"foreground_parent_continuation"}
@@ -616,13 +616,14 @@ def test_a_stop_while_the_subagent_runs(stores, backend, by) -> None:
             )
             await asyncio.wait_for(provider.reached.wait(), 30)
             stopping = asyncio.create_task(_stop(app if by == "same_app" else other))
-            while (await store.load("parent")).status is SessionStatus.RUNNING:
-                await asyncio.sleep(0.01)
+            async with asyncio.timeout(30):
+                while (await store.load("parent")).status is SessionStatus.RUNNING:
+                    await asyncio.sleep(0.01)
             if by == "another_app":
                 # The run learns of this stop only once its subagent has finished.
                 provider.release.set()
             await asyncio.wait_for(asyncio.gather(running, stopping), 60)
-            await app.drain_background_interruptions(timeout_s=10)
+            await app.drain_background_interruptions(timeout_s=30)
             stopped = await _parent(store)
             assert stopped["status"] is SessionStatus.INTERRUPTED and not stopped["round"]
             assert stopped["pending_actions"] == []
@@ -781,7 +782,7 @@ def test_a_subagent_with_a_broken_wait_of_its_own_does_not_hold_the_stop(
                 await _stop(other)
             else:
                 await _stop_and_leave_the_round(app, monkeypatch)
-                await app.drain_background_interruptions(timeout_s=10)
+                await app.drain_background_interruptions(timeout_s=30)
                 recovered = await _recover(other)
                 assert recovered.actions == (IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND,)
             stopped = await _parent(store)
@@ -814,7 +815,7 @@ def test_a_stop_above_a_nested_wait_leaves_the_subagents_waiting(stores, backend
             child_id = wait["child_session_id"]
             nested = (await store.load_checkpoint(child_id))["foreground_child_wait"]
             await _stop(other)
-            await other.drain_background_interruptions(timeout_s=10)
+            await other.drain_background_interruptions(timeout_s=30)
             stopped = await _parent(store)
             _assert_closed(stopped, gate="ordinary", child_session_id=child_id)
             assert "foreground_child_wait" in await store.load_checkpoint(child_id)
@@ -874,7 +875,7 @@ def test_a_round_whose_message_cannot_be_published_is_archived(
                 await _stop(other)
             elif closed_by == "recovery_after_the_stop":
                 await _stop_and_leave_the_round(app, monkeypatch)
-                await app.drain_background_interruptions(timeout_s=10)
+                await app.drain_background_interruptions(timeout_s=30)
                 assert "foreground_child_wait" in (await _parent(store))["round"]
                 recovered = await _recover(other)
                 assert IncompleteSessionRecoveryAction.REPAIRED_TOOL_ROUND in recovered.actions
@@ -1171,6 +1172,9 @@ def test_a_subagent_lost_after_its_answer_recovers_without_its_parent(
                     "parent", finished_only=False, child_policy=SessionClosureChildPolicy.DETACH
                 )
             # The lost process no longer renews its lease.
+            for group in list(app._session_control.execution_presence.groups.values()):
+                group.task.cancel()
+                await asyncio.gather(group.task, return_exceptions=True)
             for each in {id(each): each for each in stores}.values():
                 monkeypatch.setattr(
                     each, "_ownership_clock", lambda: datetime.now(UTC) + timedelta(hours=2)

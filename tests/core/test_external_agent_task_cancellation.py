@@ -8,7 +8,9 @@ import shlex
 import socket
 import sys
 from contextlib import asynccontextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -507,8 +509,12 @@ def test_a_native_tool_the_cli_calls_starts_no_model_call_either(tmp_path):
     asyncio.run(scenario())
 
 
+_OUTER_LIMIT_S = 10
+_INNER_LIMIT_S = 25
+
+
 async def _in_a_wait_for(run):
-    return await asyncio.wait_for(run, 60)
+    return await asyncio.wait_for(run, 300)
 
 
 async def _in_a_task_group(run):
@@ -518,22 +524,22 @@ async def _in_a_task_group(run):
 
 
 async def _with_a_deadline(run):
-    async with execution_deadline_scope(ExecutionDeadline.after(1)):
+    async with execution_deadline_scope(ExecutionDeadline.after(_INNER_LIMIT_S)):
         return await run
 
 
 async def _with_a_timeout(run):
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(_INNER_LIMIT_S):
         return await run
 
 
 async def _with_a_limited_wait(run):
-    return await asyncio.wait_for(run, 1)
+    return await asyncio.wait_for(run, _INNER_LIMIT_S)
 
 
 async def _with_a_cancel(run):
     task = asyncio.create_task(run)
-    await asyncio.wait({task}, timeout=1)
+    await asyncio.wait({task}, timeout=_INNER_LIMIT_S)
     task.cancel()
     return await task
 
@@ -549,9 +555,35 @@ def _shielded(inner):
     return wrap
 
 
-async def _stopped_in_a_wrapper(monkeypatch, wrap, stop, cleanup_s):
+def _advanceable_clock(monkeypatch):
+    """Move loop and deadline clocks forward on demand without freezing real time."""
+
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    ahead = 0.0
+
+    def now():
+        return real_time() + ahead
+
+    def advance(seconds: float) -> None:
+        nonlocal ahead
+        ahead += seconds
+        loop.call_soon(lambda: None)
+
+    monkeypatch.setattr(loop, "time", now)
+    monkeypatch.setattr("cayu.deadlines.time", SimpleNamespace(monotonic=now))
+    monkeypatch.setattr(
+        "cayu.deadlines.datetime",
+        SimpleNamespace(now=lambda tz=UTC: datetime.now(tz) + timedelta(seconds=ahead)),
+    )
+    return advance
+
+
+async def _stopped_in_a_wrapper(monkeypatch, wrap, stop, cleanup_s, *, cut_inner: bool = False):
     """What the run saw when its observer looks between the signal and the cancellation."""
 
+    loop = asyncio.get_running_loop()
+    advance = _advanceable_clock(monkeypatch)
     sleep, run, looked = (
         asyncio.sleep,
         run_external_agent,
@@ -560,7 +592,7 @@ async def _stopped_in_a_wrapper(monkeypatch, wrap, stop, cleanup_s):
     job, seen = Job(InMemoryTaskStore()), []
 
     async def refused(*args, **options):
-        raise ConnectionError("The store refused the renewal.")
+        raise TaskClaimLost("The task went to another worker.")
 
     def looking():
         if (found := looked()) and "looked" not in seen:
@@ -575,28 +607,42 @@ async def _stopped_in_a_wrapper(monkeypatch, wrap, stop, cleanup_s):
     monkeypatch.setitem(globals(), "run_external_agent", lambda *a, **k: wrap(run(*a, **k)))
 
     async def stream(call):
-        if stop == "lost worker":
+        if stop == "time limit":
+            advance(_OUTER_LIMIT_S + 0.5)
+        elif stop == "lost worker":
             monkeypatch.setattr(job.store, "heartbeat", refused)
+            advance(1.5)
         elif stop == "cancelled task":
             await job.cancel()
+            advance(1.5)
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             seen.append("interrupted")
+            if cut_inner:
+                remaining = (
+                    _INNER_LIMIT_S - _OUTER_LIMIT_S + 0.5
+                    if stop == "time limit"
+                    else _INNER_LIMIT_S + 0.5
+                )
+                loop.call_soon(advance, remaining)
             try:
-                await sleep(cleanup_s)
+                if cleanup_s is None:
+                    await asyncio.Event().wait()
+                else:
+                    await sleep(cleanup_s)
                 seen.append("cleaned up")
             except asyncio.CancelledError:
                 seen.append("cut short")
             raise
 
     worker = {
-        "time limit": {"execution_timeout_s": 0.5, "execution_grace_s": 0},
-        "lost worker": {"lease_seconds": 1},
-        "cancelled task": {"lease_seconds": 3, "execution_grace_s": 0.3},
+        "time limit": {"execution_timeout_s": _OUTER_LIMIT_S, "execution_grace_s": 0},
+        "lost worker": {"lease_seconds": 60},
+        "cancelled task": {"lease_seconds": 60, "execution_grace_s": 0.3},
     }[stop]
     lost = pytest.raises(TaskClaimLost) if stop == "lost worker" else nullcontext()
-    async with asyncio.timeout(25):
+    async with asyncio.timeout(90):
         with lost:
             await _run_a_guest(job, stream, **worker)
     return seen
@@ -612,7 +658,7 @@ def test_a_wrapped_run_hears_of_one_stop_once(monkeypatch, wrap, stop):
 @pytest.mark.parametrize("wrap", [_in_a_wait_for, _in_a_task_group])
 def test_the_grace_of_a_cancelled_task_ends_a_cleanup_that_hangs(monkeypatch, wrap):
     # It is signalled first, and its handler cancelled only after its grace.
-    seen = asyncio.run(_stopped_in_a_wrapper(monkeypatch, wrap, "cancelled task", 30))
+    seen = asyncio.run(_stopped_in_a_wrapper(monkeypatch, wrap, "cancelled task", None))
     assert seen == ["looked", "interrupted", "cut short"]
 
 
@@ -623,7 +669,9 @@ def test_the_grace_of_a_cancelled_task_ends_a_cleanup_that_hangs(monkeypatch, wr
 def test_a_shielded_run_hears_of_whatever_its_caller_sends(monkeypatch, inner, stop):
     """The observer stops it. Any cancellation after that is another one, and gets through."""
 
-    seen = asyncio.run(_stopped_in_a_wrapper(monkeypatch, _shielded(inner), stop, 30))
+    seen = asyncio.run(
+        _stopped_in_a_wrapper(monkeypatch, _shielded(inner), stop, None, cut_inner=True)
+    )
     assert seen == ["looked", "interrupted", "cut short"]
 
 

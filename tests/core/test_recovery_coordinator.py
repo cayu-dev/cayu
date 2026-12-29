@@ -7,9 +7,11 @@ from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.lost_worker_lease import LoopTime
 
 from cayu._exception_groups import _exception_graph_contains_identity
 from cayu.applications import CayuApp
@@ -22,6 +24,7 @@ from cayu.events import Event, EventType
 from cayu.execution_units import ToolRoundIdentity
 from cayu.messages import Message
 from cayu.providers.retry_policy import RetryPolicy
+from cayu.runtime import _recovery_claims as recovery_claims_module
 from cayu.runtime import _recovery_coordinator as recovery_coordinator
 from cayu.runtime import _recovery_ownership as recovery_ownership_module
 from cayu.runtime import _runtime_records as runtime_records
@@ -1043,10 +1046,14 @@ def test_incomplete_recovery_rejects_renewal_acknowledged_after_full_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> None:
+        now = {"value": time.monotonic()}
+        fake_time = SimpleNamespace(monotonic=lambda: now["value"])
+        monkeypatch.setattr(recovery_ownership_module, "time", fake_time)
+        monkeypatch.setattr(recovery_claims_module, "time", fake_time)
         monkeypatch.setattr(
             recovery_ownership_module,
             "_INCOMPLETE_RECOVERY_CLAIM_LEASE",
-            timedelta(milliseconds=50),
+            timedelta(seconds=30),
         )
         store = InMemorySessionStore()
         session = await store.create(
@@ -1063,7 +1070,9 @@ def test_incomplete_recovery_rejects_renewal_acknowledged_after_full_lease(
 
         async def delayed_renew(session_id: str, claim_id: str):
             renewed = await original_renew(session_id, claim_id)
-            await asyncio.sleep(0.06)
+            now["value"] += (
+                recovery_ownership_module._INCOMPLETE_RECOVERY_CLAIM_LEASE.total_seconds() + 1.0
+            )
             return renewed
 
         monkeypatch.setattr(coordinator._recovery_ownership, "renew_claim", delayed_renew)
@@ -1470,7 +1479,9 @@ def test_expired_incomplete_recovery_renewal_does_not_refresh_activity() -> None
     asyncio.run(scenario())
 
 
-def test_stalled_incomplete_recovery_renewal_stops_work_at_local_lease_deadline() -> None:
+def test_stalled_incomplete_recovery_renewal_stops_work_at_local_lease_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class BlockingRenewalStore(InMemorySessionStore):
         def __init__(self) -> None:
             super().__init__()
@@ -1497,6 +1508,11 @@ def test_stalled_incomplete_recovery_renewal_stops_work_at_local_lease_deadline(
                     self.renewal_finished.set()
 
     async def scenario() -> None:
+        loop_time = LoopTime()
+        now = {"value": time.monotonic()}
+        fake_time = SimpleNamespace(monotonic=lambda: now["value"])
+        monkeypatch.setattr(recovery_ownership_module, "time", fake_time)
+        monkeypatch.setattr(recovery_claims_module, "time", fake_time)
         store = BlockingRenewalStore()
         session = await store.create(
             RunRequest(
@@ -1512,7 +1528,13 @@ def test_stalled_incomplete_recovery_renewal_stops_work_at_local_lease_deadline(
             inactive_for_seconds=None,
         )
         assert claim is not None
-        short_claim = replace(claim, local_lease_deadline=time.monotonic() + 0.1)
+        heartbeat_interval = (
+            recovery_ownership_module._INCOMPLETE_RECOVERY_CLAIM_HEARTBEAT_INTERVAL_SECONDS
+        )
+        short_claim = replace(
+            claim,
+            local_lease_deadline=now["value"] + heartbeat_interval * 2,
+        )
         store.block_renewal = True
         recovery_started = asyncio.Event()
         recovery_stopped = asyncio.Event()
@@ -1531,19 +1553,23 @@ def test_stalled_incomplete_recovery_renewal_stops_work_at_local_lease_deadline(
                 recovery=recovery,
             )
         )
-        await asyncio.wait_for(recovery_started.wait(), timeout=10)
-        await asyncio.wait_for(store.renewal_dispatched.wait(), timeout=10)
-        await asyncio.sleep(0.15)
+        await asyncio.wait_for(recovery_started.wait(), timeout=30)
+        now["value"] += heartbeat_interval
+        loop_time.advance(heartbeat_interval)
+        await asyncio.wait_for(store.renewal_dispatched.wait(), timeout=30)
+        now["value"] += heartbeat_interval + 1.0
+        loop_time.advance(heartbeat_interval + 1.0)
+        await asyncio.sleep(0.01)
         assert owner.done() is False
         assert recovery_stopped.is_set() is False
         release_recovery.set()
         with pytest.raises(_IncompleteRecoveryClaimLost):
-            await asyncio.wait_for(owner, timeout=1)
+            await asyncio.wait_for(owner, timeout=30)
         assert recovery_stopped.is_set()
         assert not store.renewal_finished.is_set()
 
         store.release_renewal.set()
-        await asyncio.wait_for(store.renewal_finished.wait(), timeout=1)
+        await asyncio.wait_for(store.renewal_finished.wait(), timeout=30)
         await app._recovery_ownership.cleanup_claim(
             authority=claim.require_authority(),
             authoritative_failure=None,
@@ -1732,7 +1758,7 @@ def test_incomplete_recovery_owner_cancellation_drains_opaque_work() -> None:
                 recovery=recovery,
             )
         )
-        assert await asyncio.to_thread(work_started.wait, 1)
+        assert await asyncio.to_thread(work_started.wait, 30)
         assert owner.cancel("stop recovery") is True
         await asyncio.sleep(0)
         assert owner.done() is False
@@ -1744,7 +1770,7 @@ def test_incomplete_recovery_owner_cancellation_drains_opaque_work() -> None:
 
         release_work.set()
         with pytest.raises(asyncio.CancelledError, match="stop recovery"):
-            await asyncio.wait_for(owner, timeout=1)
+            await asyncio.wait_for(owner, timeout=30)
         assert owner.cancelled() is True
         assert owner.cancelling() == 1
         await coordinator._recovery_ownership.cleanup_claim(
@@ -1779,14 +1805,14 @@ def test_preclaimed_terminal_operation_cancellation_drains_opaque_work() -> None
                 operation_name="terminal opaque work",
             )
         )
-        assert await asyncio.to_thread(work_started.wait, 1)
+        assert await asyncio.to_thread(work_started.wait, 30)
         assert owner.cancel("stop finalization") is True
         await asyncio.sleep(0)
         assert owner.done() is False
 
         release_work.set()
         with pytest.raises(asyncio.CancelledError, match="stop finalization"):
-            await asyncio.wait_for(owner, timeout=1)
+            await asyncio.wait_for(owner, timeout=30)
         assert owner.cancelled() is True
         assert owner.cancelling() == 1
         heartbeat.cancel()

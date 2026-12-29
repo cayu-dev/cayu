@@ -6,8 +6,11 @@ import asyncio
 import logging
 import time
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
+from tests.core.test_task_deferral import _hold_handler_clock
 
 from cayu import Tool, ToolEffect, ToolResult, ToolSpec
 from cayu.agents import AgentSpec
@@ -46,7 +49,13 @@ GIVE_UP_S = 8.0
 
 
 class StalledProvider(ScriptedModelProvider):
+    def __init__(self, responses, *, on_enter=None):
+        super().__init__(responses)
+        self._on_enter = on_enter
+
     async def stream(self, request):
+        if self._on_enter is not None:
+            self._on_enter()
         await asyncio.Event().wait()
         yield ModelStreamEvent.completed()
 
@@ -54,16 +63,52 @@ class StalledProvider(ScriptedModelProvider):
 class StalledTool(Tool):
     spec = ToolSpec(name="wait", effect=ToolEffect.NONE)
 
+    def __init__(self, *, on_enter=None):
+        self._on_enter = on_enter
+
     async def run(self, ctx, arguments):
+        if self._on_enter is not None:
+            self._on_enter()
         await asyncio.Event().wait()
         return ToolResult(content="unreachable")
 
 
-def _app(store, provider=None) -> CayuApp:
+def _app(store, provider=None, *, on_enter=None) -> CayuApp:
     app = CayuApp(task_store=store, enable_logging=False)
-    app.register_provider(provider or StalledProvider([]), default=True)
-    app.register_agent(AgentSpec(name="worker", model="scripted"), tools=[StalledTool()])
+    app.register_provider(provider or StalledProvider([], on_enter=on_enter), default=True)
+    app.register_agent(
+        AgentSpec(name="worker", model="scripted"), tools=[StalledTool(on_enter=on_enter)]
+    )
     return app
+
+
+def _stepped_handler_clock(monkeypatch):
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    start, wall = real_time(), datetime.now(UTC)
+    ahead = 0.0
+    running_offset = None
+
+    def now():
+        current = real_time()
+        if running_offset is None:
+            return start + ahead if current - start < 30 else current + ahead
+        return current + running_offset
+
+    def step(seconds: float, *, resume: bool = False) -> None:
+        nonlocal ahead, running_offset
+        ahead += seconds
+        if resume:
+            running_offset = start + ahead - real_time()
+        loop.call_soon(lambda: None)
+
+    monkeypatch.setattr(loop, "time", now)
+    monkeypatch.setattr("cayu.deadlines.time", SimpleNamespace(monotonic=now))
+    monkeypatch.setattr(
+        "cayu.deadlines.datetime",
+        SimpleNamespace(now=lambda tz: wall + timedelta(seconds=now() - start)),
+    )
+    return step
 
 
 _EXPIRY_LOG = "Task handler passed its time limit"
@@ -197,11 +242,16 @@ def test_retry_forever_handler_fails_its_task_at_the_limit(
 
 
 @pytest.mark.parametrize("hang", ["model", "tool"])
-def test_run_in_flight_at_the_hard_limit_ends_interrupted(hang):
+def test_run_in_flight_at_the_hard_limit_ends_interrupted(hang, monkeypatch):
     async def scenario():
+        advance = _hold_handler_clock(monkeypatch)
         store = InMemoryTaskStore()
+
+        def on_enter():
+            advance(TIMEOUT_S)
+
         provider = (
-            StalledProvider([])
+            StalledProvider([], on_enter=on_enter)
             if hang == "model"
             else ScriptedModelProvider(
                 [
@@ -210,7 +260,7 @@ def test_run_in_flight_at_the_hard_limit_ends_interrupted(hang):
                 ]
             )
         )
-        app = _app(store, provider)
+        app = _app(store, provider, on_enter=on_enter if hang == "tool" else None)
         task = await store.create_task(TaskCreate(type="job"))
 
         async def handler(app, task, worker_id):
@@ -300,13 +350,15 @@ def test_grace_period_lets_the_handler_deliver_and_refuses_new_runs(caplog):
     asyncio.run(scenario())
 
 
-def test_time_limit_logs_when_it_passes_and_when_it_fails_the_task(caplog):
+def test_time_limit_logs_when_it_passes_and_when_it_fails_the_task(caplog, monkeypatch):
     caplog.set_level(logging.WARNING, logger="cayu.tasks.worker")
     timeout_s = 1.0
 
     async def scenario():
+        step = _stepped_handler_clock(monkeypatch)
+        entered = asyncio.Event()
         store = InMemoryTaskStore()
-        app = _app(store)
+        app = _app(store, on_enter=entered.set)
         task = await store.create_task(TaskCreate(type="job"))
 
         async def handler(app, task, worker_id):
@@ -322,7 +374,7 @@ def test_time_limit_logs_when_it_passes_and_when_it_fails_the_task(caplog):
                 ),
             )
 
-        await asyncio.wait_for(
+        worker = asyncio.create_task(
             run_task_worker(
                 app,
                 store,
@@ -332,9 +384,16 @@ def test_time_limit_logs_when_it_passes_and_when_it_fails_the_task(caplog):
                 poll_interval_s=0.02,
                 execution_timeout_s=timeout_s,
                 execution_grace_s=GRACE_S,
-            ),
-            GIVE_UP_S,
+            )
         )
+        await asyncio.wait_for(entered.wait(), GIVE_UP_S)
+        step(timeout_s - GRACE_S)
+        async with asyncio.timeout(GIVE_UP_S):
+            while not _worker_warnings(caplog, _EXPIRY_LOG):
+                assert not worker.done(), "Worker exited before logging handler time limit expiry"
+                await asyncio.sleep(0)
+        step(GRACE_S, resume=True)
+        await asyncio.wait_for(worker, GIVE_UP_S)
         final = await store.load_task(task.id)
         assert final.status is TaskStatus.FAILED
         assert final.error["error"] == "ExecutionDeadlineExceeded"
@@ -1077,15 +1136,18 @@ def test_nested_handler_limits_preserve_outer_admission_and_session_accounting()
 
 
 @pytest.mark.parametrize("worker_limit", [None, 60])
-def test_a_limit_the_handler_set_itself_is_recorded_like_the_workers(worker_limit, caplog):
+def test_a_limit_the_handler_set_itself_is_recorded_like_the_workers(
+    worker_limit, caplog, monkeypatch
+):
     """One worker, two task types, each with its own limit inside the handler."""
 
     async def scenario():
+        advance = _hold_handler_clock(monkeypatch)
         store = InMemoryTaskStore()
-        app = _app(store)
+        limits = {"short": 0.3, "long": 30}
+        app = _app(store, on_enter=lambda: advance(limits["short"]))
         short = await store.create_task(TaskCreate(type="short", restartable=True))
         long = await store.create_task(TaskCreate(type="long"))
-        limits = {"short": 0.3, "long": 30}
 
         async def handler(app, task, worker_id):
             async with HandlerTimeLimit(limits[task.type], grace_s=0.1):
@@ -1189,19 +1251,23 @@ def test_a_limit_the_handler_catches_or_another_deadline_is_not_recorded_as_its_
 
 
 @pytest.mark.parametrize("inner_s, source", [(0.5, "task_handler"), (30, "task_worker")])
-def test_the_limit_that_ended_the_handler_is_recorded_in_the_workers_grace(inner_s, source):
+def test_the_limit_that_ended_the_handler_is_recorded_in_the_workers_grace(
+    inner_s, source, monkeypatch
+):
     """The worker's grace starts at once here, so its own limit has always passed."""
 
     async def scenario():
+        advance = _hold_handler_clock(monkeypatch)
         store = InMemoryTaskStore()
         app = _app(store)
         task = await store.create_task(TaskCreate(type="job"))
+        worker_s = 20 if source == "task_handler" else 1
 
         async def handler(app, task, worker_id):
             async with HandlerTimeLimit(inner_s, grace_s=0.1):
+                advance(inner_s if source == "task_handler" else worker_s)
                 await asyncio.Event().wait()
 
-        worker_s = 20 if source == "task_handler" else 1
         await asyncio.wait_for(
             run_task_worker(
                 app,

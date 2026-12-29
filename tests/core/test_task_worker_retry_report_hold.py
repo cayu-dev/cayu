@@ -74,22 +74,22 @@ def test_operator_hold_of_returning_retry_does_not_abort_worker(
                 handler,
                 worker_id="owner",
                 max_tasks=2,
-                lease_seconds=3,
+                lease_seconds=60,
                 reclaim=False,
                 recover_interrupted_handoffs=False,
                 poll_interval_s=0.01,
             )
         )
         try:
-            await asyncio.wait_for(started.wait(), 5)
+            await asyncio.wait_for(started.wait(), 30)
             if pause:
                 await store.pause_task(first.id, reason="operator paused this job")
                 # The heartbeat already recognizes this intentional ownership
                 # release. The failure is in later report disposition, not the
                 # heartbeat's handling of a held claim.
-                await asyncio.wait_for(heartbeat_saw_hold.wait(), 5)
+                await asyncio.wait_for(heartbeat_saw_hold.wait(), 30)
             finish.set()
-            done, _ = await asyncio.wait({worker}, timeout=5)
+            done, _ = await asyncio.wait({worker}, timeout=30)
             assert done, "The worker failed to drain"
             result = (await asyncio.gather(worker, return_exceptions=True))[0]
             first_state = await store.load_task(first.id)
