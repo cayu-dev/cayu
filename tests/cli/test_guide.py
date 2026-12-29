@@ -1526,6 +1526,349 @@ def test_untrusted_code_guide_sandbox_test_runs(capsys, tmp_path: Path) -> None:
     namespace["test_the_report_is_counted_in_a_sandbox"](tmp_path)
 
 
+def test_untrusted_code_guide_multi_script_steps_resume_after_restart(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from cayu import CayuApp
+    from cayu.artifacts import ArtifactScope, LocalArtifactStore
+    from cayu.runners import LocalRunner
+    from cayu.storage import SQLiteTaskStepStore, SQLiteTaskStore
+    from cayu.tasks import TaskCreate, TaskQuery, TaskStatus, run_task_worker
+    from cayu.workspaces import SandboxScript
+
+    assert main(["guide", "untrusted-code#run-a-reviewed-script-and-get-its-files-back"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("## Run a reviewed script and get its files back\n")
+
+    guide_refs = re.findall(r"`(cayu guide [^`]+)`", section)
+    assert "cayu guide lost-worker#save-other-steps-with-tasksteps" in guide_refs
+    assert "cayu guide lost-worker#restart-the-task-after-the-worker-is-lost" in guide_refs
+    for command in guide_refs:
+        tokens = shlex.split(command)[1:]
+        assert main(tokens) == 0, command
+        assert capsys.readouterr().out, command
+
+    snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(snippets) == 3
+    example = snippets[-1]
+    assert "tests." not in example
+    namespace: dict[str, Any] = {}
+    exec(compile(example, "untrusted-code-multi-script-example", "exec"), namespace)
+    make_handler = namespace["make_script_job_handler"]
+
+    def script_for(name: str, *, fail_code: int = 0) -> SandboxScript:
+        source = (
+            "import json, pathlib, sys\n"
+            "params = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+            "out_dir = pathlib.Path(sys.argv[2])\n"
+            "log_path = pathlib.Path(params['log'])\n"
+            "existing = log_path.read_text().splitlines() if log_path.exists() else []\n"
+            f"run_number = existing.count({name!r}) + 1\n"
+            f"with log_path.open('a', encoding='utf-8') as handle:\n"
+            f"    handle.write({name!r} + '\\n')\n"
+            f"(out_dir / '{name}.json').write_text(\n"
+            f"    json.dumps({{'script': {name!r}, 'account': params['account'], 'run': run_number}})\n"
+            ")\n"
+        )
+        if fail_code != 0:
+            source += f"print('script failed', file=sys.stderr)\nsys.exit({fail_code})\n"
+        return SandboxScript(source=source, name=f"{name}.py")
+
+    async def wait_for_status(
+        store: SQLiteTaskStore, task_id: str, target: TaskStatus, stop: asyncio.Event
+    ) -> Any:
+        try:
+            async with asyncio.timeout(15):
+                while True:
+                    loaded = await store.load_task(task_id)
+                    if loaded is not None and loaded.status is target:
+                        return loaded
+                    await asyncio.sleep(0.02)
+        finally:
+            stop.set()
+
+    # 1. Stop after the first script's step is saved; rebuild on the same SQLite stores and
+    # artifact store; restarted task skips the first script and finishes with all files.
+    async def case_resume_after_first_step() -> None:
+        db_path = tmp_path / "resume.db"
+        artifacts_dir = tmp_path / "resume-artifacts"
+        sandbox_dir = tmp_path / "resume-sandbox"
+        sandbox_dir.mkdir()
+        runs_log = tmp_path / "resume-runs.log"
+
+        scripts = {
+            "accounts": script_for("accounts"),
+            "invoices": script_for("invoices"),
+            "payments": script_for("payments"),
+        }
+        now = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+        def clock() -> datetime:
+            return now[0]
+
+        class StopAfterFirstSavedStep(BaseException):
+            pass
+
+        class StopAfterFirstSaveStepStore(SQLiteTaskStepStore):
+            def __init__(self, path: Path) -> None:
+                super().__init__(path)
+                self.stopped = False
+
+            async def save_step(self, task_id: str, step: str, result: Any) -> Any:
+                saved = await super().save_step(task_id, step, result)
+                if not self.stopped:
+                    self.stopped = True
+                    raise StopAfterFirstSavedStep("worker stopped after first step saved")
+                return saved
+
+        step_store1 = StopAfterFirstSaveStepStore(db_path)
+        app1 = CayuApp(
+            task_store=SQLiteTaskStore(db_path, clock=clock, ownership_clock=clock),
+            task_step_store=step_store1,
+            enable_logging=False,
+        )
+        artifacts1 = LocalArtifactStore(artifacts_dir)
+        runner1 = LocalRunner(sandbox_dir, inherit_env=False)
+        try:
+            created = await app1.create_task(
+                TaskCreate(
+                    type="script-job",
+                    restartable=True,
+                    max_restarts=2,
+                    input={"account": "example", "log": str(runs_log)},
+                )
+            )
+            claimed = await app1.task_store.claim_task(
+                "worker-1", TaskQuery(type="script-job"), lease_seconds=5
+            )
+            assert claimed is not None and claimed.id == created.id
+            assert claimed.lease_expires_at is not None
+            await app1.task_store.mark_claimed_task_execution_started(
+                claimed.id, "worker-1", claimed.lease_expires_at
+            )
+            handler1 = make_handler(runner1, artifacts1, scripts)
+            with pytest.raises(StopAfterFirstSavedStep):
+                await handler1(app1, claimed, "worker-1")
+
+            assert runs_log.read_text(encoding="utf-8").splitlines() == ["accounts"]
+            saved_before_restart = await step_store1.list_steps(created.id)
+            assert [step.step for step in saved_before_restart] == ["script:accounts"]
+            first_step = await step_store1.load_step(created.id, "script:accounts")
+            assert first_step is not None
+            first_artifact_id = first_step.result["files"]["accounts.json"]
+        finally:
+            await app1.aclose()
+
+        # Worker-1 is gone and its lease expired past single-worker reconciliation delay.
+        now[0] += timedelta(seconds=30)
+        app2 = CayuApp(
+            task_store=SQLiteTaskStore(db_path, clock=clock, ownership_clock=clock),
+            task_step_store=SQLiteTaskStepStore(db_path),
+            enable_logging=False,
+        )
+        artifacts2 = LocalArtifactStore(artifacts_dir)
+        runner2 = LocalRunner(sandbox_dir, inherit_env=False)
+        stop = asyncio.Event()
+        try:
+            worker = asyncio.create_task(
+                run_task_worker(
+                    app2,
+                    app2.task_store,
+                    make_handler(runner2, artifacts2, scripts),
+                    worker_id="worker-2",
+                    query=TaskQuery(type="script-job"),
+                    reconcile_abandoned_after_s=1,
+                    restart_abandoned=True,
+                    stop=stop,
+                    poll_interval_s=0.02,
+                    reclaim_every_s=0.02,
+                )
+            )
+            completed = await wait_for_status(
+                app2.task_store, created.id, TaskStatus.COMPLETED, stop
+            )
+            await asyncio.wait_for(worker, 15)
+
+            assert completed.restart_count == 1
+            assert runs_log.read_text(encoding="utf-8").splitlines() == [
+                "accounts",
+                "invoices",
+                "payments",
+            ]
+            script_results = completed.result["scripts"]
+            assert script_results["accounts"]["files"]["accounts.json"] == first_artifact_id
+            for name in ("accounts", "invoices", "payments"):
+                entry = script_results[name]
+                assert entry["exit_code"] == 0
+                artifact_id = entry["files"][f"{name}.json"]
+                loaded = await artifacts2.read_bytes(artifact_id)
+                assert json.loads(loaded.content) == {
+                    "script": name,
+                    "account": "example",
+                    "run": 1,
+                }
+        finally:
+            await app2.aclose()
+
+    asyncio.run(case_resume_after_first_step())
+
+    # 2. A script that exits with an error leaves no saved step and stores no artifact.
+    async def case_failing_script_saves_no_step() -> None:
+        db_path = tmp_path / "failing.db"
+        artifacts_dir = tmp_path / "failing-artifacts"
+        sandbox_dir = tmp_path / "failing-sandbox"
+        sandbox_dir.mkdir()
+        runs_log = tmp_path / "failing-runs.log"
+
+        scripts = {
+            "accounts": script_for("accounts"),
+            "broken": script_for("broken", fail_code=2),
+        }
+        app = CayuApp(
+            task_store=SQLiteTaskStore(db_path),
+            task_step_store=SQLiteTaskStepStore(db_path),
+            enable_logging=False,
+        )
+        artifacts = LocalArtifactStore(artifacts_dir)
+        runner = LocalRunner(sandbox_dir, inherit_env=False)
+        try:
+            created = await app.create_task(
+                TaskCreate(
+                    type="script-job",
+                    restartable=True,
+                    input={"account": "example", "log": str(runs_log)},
+                )
+            )
+            await run_task_worker(
+                app,
+                app.task_store,
+                make_handler(runner, artifacts, scripts),
+                worker_id="worker-1",
+                query=TaskQuery(type="script-job"),
+                max_tasks=1,
+                poll_interval_s=0.02,
+            )
+            failed = await app.task_store.load_task(created.id)
+            assert failed is not None and failed.status is TaskStatus.FAILED
+            saved_steps = await app.task_step_store.list_steps(created.id)
+            assert [step.step for step in saved_steps] == ["script:accounts"]
+            listed = await artifacts.list(
+                scope=ArtifactScope.ENVIRONMENT, environment_name="sandbox"
+            )
+            assert [item.filename for item in listed.artifacts] == ["accounts.json"]
+        finally:
+            await app.aclose()
+
+    asyncio.run(case_failing_script_saves_no_step())
+
+    # 3. Interrupted before step save: a rerun with different bytes gets a new artifact id
+    # without ArtifactIdentityConflictError, leaving the lost run's artifact unreferenced.
+    async def case_interrupted_before_save_gets_new_artifact_id() -> None:
+        db_path = tmp_path / "rerun.db"
+        artifacts_dir = tmp_path / "rerun-artifacts"
+        sandbox_dir = tmp_path / "rerun-sandbox"
+        sandbox_dir.mkdir()
+        runs_log = tmp_path / "rerun-runs.log"
+
+        scripts = {"accounts": script_for("accounts")}
+        now = [datetime(2026, 1, 1, tzinfo=UTC)]
+
+        def clock() -> datetime:
+            return now[0]
+
+        class CrashBeforeSave(BaseException):
+            pass
+
+        class CrashBeforeFirstSaveStepStore(SQLiteTaskStepStore):
+            def __init__(self, path: Path) -> None:
+                super().__init__(path)
+                self.crashed = False
+
+            async def save_step(self, task_id: str, step: str, result: Any) -> Any:
+                if not self.crashed:
+                    self.crashed = True
+                    raise CrashBeforeSave("worker died after put_bytes, before save_step")
+                return await super().save_step(task_id, step, result)
+
+        app1 = CayuApp(
+            task_store=SQLiteTaskStore(db_path, clock=clock, ownership_clock=clock),
+            task_step_store=CrashBeforeFirstSaveStepStore(db_path),
+            enable_logging=False,
+        )
+        artifacts1 = LocalArtifactStore(artifacts_dir)
+        runner1 = LocalRunner(sandbox_dir, inherit_env=False)
+        try:
+            created = await app1.create_task(
+                TaskCreate(
+                    type="script-job",
+                    restartable=True,
+                    max_restarts=2,
+                    input={"account": "example", "log": str(runs_log)},
+                )
+            )
+            claimed = await app1.task_store.claim_task(
+                "worker-1", TaskQuery(type="script-job"), lease_seconds=5
+            )
+            assert claimed is not None and claimed.lease_expires_at is not None
+            await app1.task_store.mark_claimed_task_execution_started(
+                claimed.id, "worker-1", claimed.lease_expires_at
+            )
+            with pytest.raises(CrashBeforeSave):
+                await make_handler(runner1, artifacts1, scripts)(app1, claimed, "worker-1")
+            assert await app1.task_step_store.list_steps(created.id) == []
+        finally:
+            await app1.aclose()
+
+        now[0] += timedelta(seconds=30)
+        app2 = CayuApp(
+            task_store=SQLiteTaskStore(db_path, clock=clock, ownership_clock=clock),
+            task_step_store=SQLiteTaskStepStore(db_path),
+            enable_logging=False,
+        )
+        artifacts2 = LocalArtifactStore(artifacts_dir)
+        runner2 = LocalRunner(sandbox_dir, inherit_env=False)
+        stop = asyncio.Event()
+        try:
+            worker = asyncio.create_task(
+                run_task_worker(
+                    app2,
+                    app2.task_store,
+                    make_handler(runner2, artifacts2, scripts),
+                    worker_id="worker-2",
+                    query=TaskQuery(type="script-job"),
+                    reconcile_abandoned_after_s=1,
+                    restart_abandoned=True,
+                    stop=stop,
+                    poll_interval_s=0.02,
+                    reclaim_every_s=0.02,
+                )
+            )
+            completed = await wait_for_status(
+                app2.task_store, created.id, TaskStatus.COMPLETED, stop
+            )
+            await asyncio.wait_for(worker, 15)
+
+            assert runs_log.read_text(encoding="utf-8").splitlines() == ["accounts", "accounts"]
+            kept_id = completed.result["scripts"]["accounts"]["files"]["accounts.json"]
+            kept = await artifacts2.read_bytes(kept_id)
+            assert json.loads(kept.content) == {
+                "script": "accounts",
+                "account": "example",
+                "run": 2,
+            }
+            listed = await artifacts2.list(
+                scope=ArtifactScope.ENVIRONMENT, environment_name="sandbox"
+            )
+            assert len(listed.artifacts) == 2
+            assert kept_id in {item.id for item in listed.artifacts}
+        finally:
+            await app2.aclose()
+
+    asyncio.run(case_interrupted_before_save_gets_new_artifact_id())
+
+
 def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> None:
     from datetime import timedelta
 

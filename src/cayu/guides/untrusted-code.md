@@ -270,6 +270,85 @@ changed. Outside a tool, `runner` is any `Runner`: the one a
 a Docker one. It needs Python 3 and `sh` in the image.
 Give the script its credential through virtual egress, not in `parameters`.
 
+`run_sandbox_script` records nothing itself: if one job runs several scripts and
+the worker stops between them, a rerun starts over unless each script runs
+inside `steps.run(name, ...)` from `task_steps`
+(`cayu guide lost-worker#save-other-steps-with-tasksteps`). Inside each step,
+store every output file with `ArtifactStore.put_bytes(...)` without passing an
+`artifact_id` so each run gets fresh ids, and return only small JSON (the exit
+code and the artifact ids by file name, not the file bytes). Do not derive an
+`artifact_id` from the task and file name: a repeated read can return different
+bytes, and `put_bytes` refuses different content under an existing id with
+`ArtifactIdentityConflictError`. Raise inside the step if the script timed out
+(`result.execution.timed_out`), was cancelled, or exited with a non-zero code so
+nothing is saved for it; the task then fails or is retried as the application
+chose:
+
+```python
+from collections.abc import Mapping
+from typing import Any
+
+from cayu.artifacts import ArtifactScope, ArtifactStore
+from cayu.runners import Runner
+from cayu.tasks import complete_managed_task, task_steps
+from cayu.workspaces import SandboxScript, run_sandbox_script
+
+
+def make_script_job_handler(
+    runner: Runner,
+    artifact_store: ArtifactStore,
+    scripts: Mapping[str, SandboxScript],
+    *,
+    environment_name: str = "sandbox",
+    timeout_s: int | None = 300,
+):
+    async def handle_script_job(app: Any, task: Any, worker_id: str) -> None:
+        steps = task_steps(app.task_step_store, task)
+
+        async def run_one(name: str, script: SandboxScript) -> dict[str, Any]:
+            result = await run_sandbox_script(
+                runner, script, parameters=task.input, timeout_s=timeout_s
+            )
+            execution = result.execution
+            if execution.timed_out:
+                raise TimeoutError(f"Script {name} timed out.")
+            if execution.cancelled:
+                raise RuntimeError(f"Script {name} was cancelled.")
+            if execution.exit_code != 0:
+                raise RuntimeError(
+                    f"Script {name} exited with code {execution.exit_code}: "
+                    f"{execution.stderr.strip()}"
+                )
+            files: dict[str, str] = {}
+            for filename, content in sorted(result.files.items()):
+                stored = await artifact_store.put_bytes(
+                    content,
+                    filename=filename,
+                    scope=ArtifactScope.ENVIRONMENT,
+                    environment_name=environment_name,
+                    metadata={"task_id": task.id, "step": name},
+                )
+                files[filename] = stored.id
+            return {"exit_code": execution.exit_code, "files": files}
+
+        results: dict[str, Any] = {}
+        for name, script in scripts.items():
+            results[name] = await steps.run(
+                f"script:{name}",
+                lambda name=name, script=script: run_one(name, script),
+            )
+        await complete_managed_task(app.task_store, task, worker_id, {"scripts": results})
+
+    return handle_script_job
+```
+
+A script interrupted before its step was saved runs again after a restart, so
+each script should only read or be safe to repeat; files the lost attempt
+already wrote stay in the artifact store with no step referring to them. The
+handler also needs a restartable task (`restartable=True`) and a worker that
+restarts abandoned tasks
+(`cayu guide lost-worker#restart-the-task-after-the-worker-is-lost`).
+
 ## Test code that uses a sandbox
 
 `cayu.testing.FakeSandboxBroker` is Cloud's sandbox broker in memory, so a test can drive
