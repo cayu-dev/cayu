@@ -1,7 +1,8 @@
 """Asks a provider what it charged for calls that settled before it knew.
 
 Nothing asks on a timer. A charge is read when a new call would be refused for lack of
-room, the oldest first, one at a time, until there is room.
+room, the oldest first, one at a time, until there is room, or when somebody asks about
+one call.
 """
 
 from __future__ import annotations
@@ -10,9 +11,10 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from cayu.budgets._batch import BudgetBatchMember, BudgetBatchResult
-from cayu.budgets._pending_charges import ChargeOutcome
+from cayu.budgets._pending_charges import ChargeOutcome, PendingCharge
 from cayu.budgets.base import (
     BudgetLedger,
     BudgetLimit,
@@ -23,10 +25,17 @@ from cayu.budgets.base import (
     settles_at_reported_charge,
 )
 from cayu.budgets.pricing import PriceBook, estimate_session_cost
-from cayu.budgets.request_charges import PendingRequestCharge, pending_request_charge
+from cayu.budgets.request_charges import (
+    PendingRequestCharge,
+    RequestCharge,
+    pending_request_charge,
+)
 from cayu.events import Event
 from cayu.providers.base import ModelProvider
 from cayu.runtime.stop_policy import approaching_cost_limit
+
+if TYPE_CHECKING:
+    from cayu.budgets.request_charge_reads import RequestChargeSettlement
 
 logger = logging.getLogger("cayu.budgets")
 
@@ -200,34 +209,66 @@ class PendingRequestCharges:
                 await renew()
                 continue
             await renew()
-            if isinstance(charge, PendingRequestCharge):
+            settled = await self._settle(call, charge, limit.currency)
+            if settled is None:
                 continue
-            outcome: ChargeOutcome = "unavailable"
-            amount = None
-            if charge is not None:
-                amount = charge.amount_in(limit.currency)
-                outcome = "other_currency" if amount is None else "reported"
-            settled = await self._ledger._settle_pending_charge(
-                reservation_id=call.reservation_id,
-                request_id=call.request_id,
-                amount=call.counted_amount if amount is None else amount,
-                outcome=outcome,
-            )
-            if amount is not None and settled.outcome == "by_hand" and settled.amount != amount:
-                logger.warning(
-                    "%s charged %s %s for request %s, and a person had settled it at %s "
-                    "meanwhile. The amount set by hand stays.",
-                    call.provider_name,
-                    amount,
-                    limit.currency,
-                    call.request_id,
-                    settled.amount,
-                )
             if settled.amount != call.counted_amount:
                 freed.append(call.counted_amount - settled.amount)
                 if _exact_sum(freed) >= missing:
                     break
         return _exact_sum(freed) > 0
+
+    async def ask(self, call: PendingCharge, currency: str) -> None:
+        """Ask now what one call was charged, and settle it by the provider's answer.
+
+        A provider that isn't registered here, or that gives no answer, raises
+        ``LookupError``. Nothing changes then.
+        """
+
+        provider = None if self._provider is None else self._provider(call.provider_name)
+        if provider is None:
+            raise LookupError(f"No provider {call.provider_name!r} is registered here to ask.")
+        try:
+            charge = await provider.read_request_charge(call.request_id)
+        except Exception as exc:
+            raise LookupError(
+                f"{call.provider_name} didn't say what the request was charged "
+                f"({type(exc).__name__}). The call stays counted in full."
+            ) from exc
+        await self._settle(call, charge, currency)
+
+    async def _settle(
+        self,
+        call: PendingCharge,
+        charge: RequestCharge | PendingRequestCharge | None,
+        currency: str,
+    ) -> RequestChargeSettlement | None:
+        """Settle ``call`` by the provider's answer; ``None`` while that is still pending."""
+
+        if isinstance(charge, PendingRequestCharge):
+            return None
+        outcome: ChargeOutcome = "unavailable"
+        amount = None
+        if charge is not None:
+            amount = charge.amount_in(currency)
+            outcome = "other_currency" if amount is None else "reported"
+        settled = await self._ledger._settle_pending_charge(
+            reservation_id=call.reservation_id,
+            request_id=call.request_id,
+            amount=call.counted_amount if amount is None else amount,
+            outcome=outcome,
+        )
+        if amount is not None and settled.outcome == "by_hand" and settled.amount != amount:
+            logger.warning(
+                "%s charged %s %s for request %s, and a person had settled it at %s "
+                "meanwhile. The amount set by hand stays.",
+                call.provider_name,
+                amount,
+                currency,
+                call.request_id,
+                settled.amount,
+            )
+        return settled
 
     async def explain(
         self, limit: _EffectiveBudgetLimit, refusal: BudgetReservationResult

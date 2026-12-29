@@ -181,6 +181,7 @@ from cayu.server._browser_client import (
     BROWSER_CLIENT_TYPES,
     browser_client_url,
 )
+from cayu.server._budget_routes import register_budget_routes
 from cayu.server._capabilities import inspect_control_plane_capabilities
 from cayu.server._captured_evaluation_routes import (
     register_captured_evaluation_launch_routes,
@@ -4920,6 +4921,7 @@ def create_router(
     register_task_series_routes(
         bounded_control_plane_router, cayu_app=cayu_app, protected=protected
     )
+    register_budget_routes(bounded_control_plane_router, cayu_app, protected, optional_auth_context)
 
     async def _require_settle_access(
         auth_context: AuthContext | None,

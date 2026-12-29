@@ -526,7 +526,8 @@ cap = BudgetLimit.usd(
   nothing changes: `settlement.changed` is false and the rest says which amount stands and
   who gave it.
 
-  The same from a shell, on the project's own store or with `--sqlite` or `--postgres`:
+  The same from a shell, on the project's own store, with `--sqlite` or `--postgres`, or
+  for a running server or a Cloud Agent with `--server-url` or `--application`:
 
   ```sh
   cayu budget pending --scope app
@@ -534,7 +535,11 @@ cap = BudgetLimit.usd(
   ```
 
   `settle` prints what the call holds and asks before it writes. `--in-full` in place of
-  `--amount` leaves the call at that for good.
+  `--amount` leaves the call at that for good. Through a server, the caller it
+  authenticated is recorded, and the caller needs full access.
+  `cayu budget ask REQUEST_ID --scope app --provider NAME` asks the call's provider now,
+  without waiting for a refused call. Only a server has the provider, so it takes
+  `--server-url` or `--application`.
 - A request that got no answer in time counts in full too, since it may have been billed.
   When `retry_on_timeout` sends it again, the new request settles at its own charge.
 - A provider that isn't declared is refused before the call. Declare it only where the

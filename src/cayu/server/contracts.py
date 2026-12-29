@@ -3898,6 +3898,63 @@ class ApiTaskDetail(ApiTaskListItem):
     )
 
 
+class ApiRequestCharge(ApiBaseModel):
+    """One call under one budget limit whose charge didn't come with its answer."""
+
+    reservation_id: str
+    request_id: str
+    provider: str
+    model: str
+    session_id: str
+    agent: str
+    called_at: datetime
+    limit_id: str
+    window: str
+    currency: str
+    #: What it settled at, and counts for while nobody has given an amount.
+    held: Decimal
+    #: What the provider or a person said it was charged.
+    charged: Decimal | None
+    counted: Decimal
+    outcome: Literal["pending", "reported", "unavailable", "other_currency", "by_hand"]
+    #: Whether a person can still say what it was charged.
+    open: StrictBool
+    settled_by: str | None
+    reason: str | None
+
+
+class ApiRequestChargePage(ApiBaseModel):
+    calls: list[ApiRequestCharge]
+    next_cursor: str | None
+
+
+class RequestChargeRef(ApiBaseModel):
+    """`POST /api/budgets/request-charges/ask`: the call to ask its provider about."""
+
+    reservation_id: str
+    request_id: str
+
+
+class RequestChargeSettleRequest(RequestChargeRef):
+    """`POST /api/budgets/request-charges/settle`: what one call was charged."""
+
+    #: In the limit's currency. ``null`` leaves the call at what it holds, for good.
+    amount: Decimal | None = Field(ge=0)
+    reason: str
+
+
+class ApiRequestChargeSettlement(ApiBaseModel):
+    """The amount that stands. ``changed`` is false when it was given before."""
+
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    changed: StrictBool
+    amount: Decimal
+    outcome: Literal["reported", "unavailable", "other_currency", "by_hand"]
+    settled_by: str | None
+    reason: str | None
+
+
 class TaskFailureScrubRequest(ApiBaseModel):
     """`POST /api/tasks/{task_id}/scrub-error`: report what would change without writing."""
 

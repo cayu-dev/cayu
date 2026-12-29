@@ -443,6 +443,8 @@ _FULL_ACCESS_MUTATIONS: dict[str, frozenset[tuple[str, str]]] = {
             ("POST", "/sessions/{session_id}/messages/source-snapshot"),
             ("POST", "/sessions/{session_id}/messages/{queue_id}/quarantine"),
             ("POST", "/sessions/{session_id}/messages/{queue_id}/withdraw"),
+            ("POST", "/budgets/request-charges/ask"),
+            ("POST", "/budgets/request-charges/settle"),
             ("POST", "/shared-allocations/release"),
             ("POST", "/task-graphs"),
             ("POST", "/task-series/{series_id:path}/delete"),

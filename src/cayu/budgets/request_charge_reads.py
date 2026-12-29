@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, StrictBool, field_validator
 
@@ -62,6 +63,18 @@ class LateRequestChargeCursor(BudgetReservationCursor):
     @classmethod
     def validate_request_id(cls, value: str) -> str:
         return require_durable_nonblank(value, "request_id")
+
+    def text(self) -> str:
+        """The cursor as one word, for a command line or a URL."""
+
+        return urlsafe_b64encode(self.model_dump_json().encode()).decode()
+
+    @classmethod
+    def from_text(cls, value: str) -> LateRequestChargeCursor:
+        try:
+            return cls.model_validate_json(urlsafe_b64decode(value))
+        except ValueError:
+            raise ValueError("The cursor must be the next_cursor of an earlier page.") from None
 
 
 class LateRequestChargePage(BaseModel):
@@ -157,3 +170,28 @@ def late_charge_page(read: LateChargeRows, *, limit: int) -> LateRequestChargePa
             request_id=last.request_id,
         ),
     )
+
+
+def late_charge_row(call: LateRequestCharge) -> dict[str, Any]:
+    """One call as the API and the command line show it."""
+
+    record = call.record
+    return {
+        "reservation_id": record.reservation_id,
+        "request_id": call.request_id,
+        "provider": call.provider_name,
+        "model": record.model,
+        "session_id": record.session_id,
+        "agent": record.agent_name,
+        "called_at": record.created_at.isoformat(),
+        "limit_id": record.budget_limit_id,
+        "window": record.window.storage_key,
+        "currency": record.currency,
+        "held": str(call.held),
+        "charged": None if call.charged is None else str(call.charged),
+        "counted": str(call.counted),
+        "outcome": call.outcome or "pending",
+        "open": call.open,
+        "settled_by": call.settled_by,
+        "reason": call.reason,
+    }

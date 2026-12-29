@@ -7950,6 +7950,193 @@
         }
       }
     },
+    "/api/budgets/request-charges": {
+      "get": {
+        "operation_id": "list_request_charges_api_budgets_request_charges_get",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "name": "include_settled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Settled",
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Key"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Provider"
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Request Id"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "app",
+                "agent",
+                "causal",
+                "session",
+                "run"
+              ],
+              "title": "Scope",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/ApiRequestChargePage"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/budgets/request-charges/settle": {
+      "post": {
+        "operation_id": "settle_request_charge_api_budgets_request_charges_settle_post",
+        "parameters": [],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/RequestChargeSettleRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/ApiRequestChargeSettlement"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/budgets/request-charges/ask": {
+      "post": {
+        "operation_id": "ask_for_request_charge_api_budgets_request_charges_ask_post",
+        "parameters": [],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/RequestChargeRef"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/ApiRequestCharge"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/diagnostics/model-check": {
       "post": {
         "operation_id": "run_model_check_api_diagnostics_model_check_post",
@@ -15955,6 +16142,214 @@
         "outcome"
       ],
       "title": "ApiRecentToolCall",
+      "type": "object"
+    },
+    "ApiRequestCharge": {
+      "additionalProperties": false,
+      "description": "One call under one budget limit whose charge didn't come with its answer.",
+      "properties": {
+        "agent": {
+          "title": "Agent",
+          "type": "string"
+        },
+        "called_at": {
+          "format": "date-time",
+          "title": "Called At",
+          "type": "string"
+        },
+        "charged": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Charged"
+        },
+        "counted": {
+          "title": "Counted",
+          "type": "string"
+        },
+        "currency": {
+          "title": "Currency",
+          "type": "string"
+        },
+        "held": {
+          "title": "Held",
+          "type": "string"
+        },
+        "limit_id": {
+          "title": "Limit Id",
+          "type": "string"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "open": {
+          "title": "Open",
+          "type": "boolean"
+        },
+        "outcome": {
+          "enum": [
+            "pending",
+            "reported",
+            "unavailable",
+            "other_currency",
+            "by_hand"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "provider": {
+          "title": "Provider",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "request_id": {
+          "title": "Request Id",
+          "type": "string"
+        },
+        "reservation_id": {
+          "title": "Reservation Id",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "settled_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Settled By"
+        },
+        "window": {
+          "title": "Window",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reservation_id",
+        "request_id",
+        "provider",
+        "model",
+        "session_id",
+        "agent",
+        "called_at",
+        "limit_id",
+        "window",
+        "currency",
+        "held",
+        "charged",
+        "counted",
+        "outcome",
+        "open",
+        "settled_by",
+        "reason"
+      ],
+      "title": "ApiRequestCharge",
+      "type": "object"
+    },
+    "ApiRequestChargePage": {
+      "additionalProperties": false,
+      "properties": {
+        "calls": {
+          "items": {
+            "$ref": "#/components/schemas/ApiRequestCharge"
+          },
+          "title": "Calls",
+          "type": "array"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Next Cursor"
+        }
+      },
+      "required": [
+        "calls",
+        "next_cursor"
+      ],
+      "title": "ApiRequestChargePage",
+      "type": "object"
+    },
+    "ApiRequestChargeSettlement": {
+      "additionalProperties": false,
+      "description": "The amount that stands. ``changed`` is false when it was given before.",
+      "properties": {
+        "amount": {
+          "title": "Amount",
+          "type": "string"
+        },
+        "changed": {
+          "title": "Changed",
+          "type": "boolean"
+        },
+        "outcome": {
+          "enum": [
+            "reported",
+            "unavailable",
+            "other_currency",
+            "by_hand"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "settled_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Settled By"
+        }
+      },
+      "required": [
+        "changed",
+        "amount",
+        "outcome",
+        "settled_by",
+        "reason"
+      ],
+      "title": "ApiRequestChargeSettlement",
       "type": "object"
     },
     "ApiReviewedKnowledgeEntry": {
@@ -40886,6 +41281,67 @@
         }
       },
       "title": "ReportedCostPage",
+      "type": "object"
+    },
+    "RequestChargeRef": {
+      "additionalProperties": false,
+      "description": "`POST /api/budgets/request-charges/ask`: the call to ask its provider about.",
+      "properties": {
+        "request_id": {
+          "title": "Request Id",
+          "type": "string"
+        },
+        "reservation_id": {
+          "title": "Reservation Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reservation_id",
+        "request_id"
+      ],
+      "title": "RequestChargeRef",
+      "type": "object"
+    },
+    "RequestChargeSettleRequest": {
+      "additionalProperties": false,
+      "description": "`POST /api/budgets/request-charges/settle`: what one call was charged.",
+      "properties": {
+        "amount": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Amount"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "request_id": {
+          "title": "Request Id",
+          "type": "string"
+        },
+        "reservation_id": {
+          "title": "Reservation Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reservation_id",
+        "request_id",
+        "amount",
+        "reason"
+      ],
+      "title": "RequestChargeSettleRequest",
       "type": "object"
     },
     "RequestCostRoute": {

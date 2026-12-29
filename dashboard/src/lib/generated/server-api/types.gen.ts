@@ -2439,6 +2439,124 @@ export type ApiRecentToolCall = {
 };
 
 /**
+ * ApiRequestCharge
+ *
+ * One call under one budget limit whose charge didn't come with its answer.
+ */
+export type ApiRequestCharge = {
+    /**
+     * Agent
+     */
+    agent: string;
+    /**
+     * Called At
+     */
+    called_at: string;
+    /**
+     * Charged
+     */
+    charged: string | null;
+    /**
+     * Counted
+     */
+    counted: string;
+    /**
+     * Currency
+     */
+    currency: string;
+    /**
+     * Held
+     */
+    held: string;
+    /**
+     * Limit Id
+     */
+    limit_id: string;
+    /**
+     * Model
+     */
+    model: string;
+    /**
+     * Open
+     */
+    open: boolean;
+    /**
+     * Outcome
+     */
+    outcome: 'pending' | 'reported' | 'unavailable' | 'other_currency' | 'by_hand';
+    /**
+     * Provider
+     */
+    provider: string;
+    /**
+     * Reason
+     */
+    reason: string | null;
+    /**
+     * Request Id
+     */
+    request_id: string;
+    /**
+     * Reservation Id
+     */
+    reservation_id: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Settled By
+     */
+    settled_by: string | null;
+    /**
+     * Window
+     */
+    window: string;
+};
+
+/**
+ * ApiRequestChargePage
+ */
+export type ApiRequestChargePage = {
+    /**
+     * Calls
+     */
+    calls: Array<ApiRequestCharge>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+};
+
+/**
+ * ApiRequestChargeSettlement
+ *
+ * The amount that stands. ``changed`` is false when it was given before.
+ */
+export type ApiRequestChargeSettlement = {
+    /**
+     * Amount
+     */
+    amount: string;
+    /**
+     * Changed
+     */
+    changed: boolean;
+    /**
+     * Outcome
+     */
+    outcome: 'reported' | 'unavailable' | 'other_currency' | 'by_hand';
+    /**
+     * Reason
+     */
+    reason: string | null;
+    /**
+     * Settled By
+     */
+    settled_by: string | null;
+};
+
+/**
  * ApiReviewedKnowledgeEntry
  */
 export type ApiReviewedKnowledgeEntry = {
@@ -21960,6 +22078,46 @@ export type ReportedCostPage = {
 };
 
 /**
+ * RequestChargeRef
+ *
+ * `POST /api/budgets/request-charges/ask`: the call to ask its provider about.
+ */
+export type RequestChargeRef = {
+    /**
+     * Request Id
+     */
+    request_id: string;
+    /**
+     * Reservation Id
+     */
+    reservation_id: string;
+};
+
+/**
+ * RequestChargeSettleRequest
+ *
+ * `POST /api/budgets/request-charges/settle`: what one call was charged.
+ */
+export type RequestChargeSettleRequest = {
+    /**
+     * Amount
+     */
+    amount: number | string | null;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Request Id
+     */
+    request_id: string;
+    /**
+     * Reservation Id
+     */
+    reservation_id: string;
+};
+
+/**
  * RequestCostRoute
  *
  * Aggregated cost of one method and route template inside the window.
@@ -29957,6 +30115,110 @@ export type GetArtifactContentApiArtifactsArtifactIdContentGetResponses = {
 };
 
 export type GetArtifactContentApiArtifactsArtifactIdContentGetResponse = GetArtifactContentApiArtifactsArtifactIdContentGetResponses[keyof GetArtifactContentApiArtifactsArtifactIdContentGetResponses];
+
+export type ListRequestChargesApiBudgetsRequestChargesGetData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Scope
+         */
+        scope: 'app' | 'agent' | 'causal' | 'session' | 'run';
+        /**
+         * Key
+         */
+        key?: string | null;
+        /**
+         * Provider
+         */
+        provider?: string | null;
+        /**
+         * Request Id
+         */
+        request_id?: string | null;
+        /**
+         * Include Settled
+         */
+        include_settled?: boolean;
+        /**
+         * Cursor
+         */
+        cursor?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/budgets/request-charges';
+};
+
+export type ListRequestChargesApiBudgetsRequestChargesGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListRequestChargesApiBudgetsRequestChargesGetError = ListRequestChargesApiBudgetsRequestChargesGetErrors[keyof ListRequestChargesApiBudgetsRequestChargesGetErrors];
+
+export type ListRequestChargesApiBudgetsRequestChargesGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiRequestChargePage;
+};
+
+export type ListRequestChargesApiBudgetsRequestChargesGetResponse = ListRequestChargesApiBudgetsRequestChargesGetResponses[keyof ListRequestChargesApiBudgetsRequestChargesGetResponses];
+
+export type AskForRequestChargeApiBudgetsRequestChargesAskPostData = {
+    body: RequestChargeRef;
+    path?: never;
+    query?: never;
+    url: '/api/budgets/request-charges/ask';
+};
+
+export type AskForRequestChargeApiBudgetsRequestChargesAskPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AskForRequestChargeApiBudgetsRequestChargesAskPostError = AskForRequestChargeApiBudgetsRequestChargesAskPostErrors[keyof AskForRequestChargeApiBudgetsRequestChargesAskPostErrors];
+
+export type AskForRequestChargeApiBudgetsRequestChargesAskPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiRequestCharge;
+};
+
+export type AskForRequestChargeApiBudgetsRequestChargesAskPostResponse = AskForRequestChargeApiBudgetsRequestChargesAskPostResponses[keyof AskForRequestChargeApiBudgetsRequestChargesAskPostResponses];
+
+export type SettleRequestChargeApiBudgetsRequestChargesSettlePostData = {
+    body: RequestChargeSettleRequest;
+    path?: never;
+    query?: never;
+    url: '/api/budgets/request-charges/settle';
+};
+
+export type SettleRequestChargeApiBudgetsRequestChargesSettlePostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SettleRequestChargeApiBudgetsRequestChargesSettlePostError = SettleRequestChargeApiBudgetsRequestChargesSettlePostErrors[keyof SettleRequestChargeApiBudgetsRequestChargesSettlePostErrors];
+
+export type SettleRequestChargeApiBudgetsRequestChargesSettlePostResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiRequestChargeSettlement;
+};
+
+export type SettleRequestChargeApiBudgetsRequestChargesSettlePostResponse = SettleRequestChargeApiBudgetsRequestChargesSettlePostResponses[keyof SettleRequestChargeApiBudgetsRequestChargesSettlePostResponses];
 
 export type EstimateCausalBudgetCostApiCausalBudgetsCausalBudgetIdCostPostData = {
     body: SessionCostBody;

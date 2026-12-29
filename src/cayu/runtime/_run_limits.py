@@ -40,6 +40,7 @@ from cayu._validation import (
     require_clean_nonblank,
 )
 from cayu.budgets._managed_amounts import ManagedAmount, ManagedAmountAnswer
+from cayu.budgets._pending_charges import PendingCharge
 from cayu.budgets._run_limit_accounting import RunBudgetAccountingAuthority
 from cayu.budgets.base import (
     MODEL_COMPLETION_BUDGET_SETTLEMENTS_KEY,
@@ -4044,6 +4045,11 @@ class RunLimitController:
             *effective_request_limits,
             *self.ceilings(),
         )
+
+    async def ask_for_charge(self, call: PendingCharge, currency: str) -> None:
+        """Ask a call's provider now what it charged, because somebody wants to know."""
+
+        await self._pending_charges.ask(call, currency)
 
     async def keep_pending_charges(
         self, reservations: Iterable[BudgetStepReservation], completions: Iterable[Event]

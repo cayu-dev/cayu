@@ -1273,6 +1273,32 @@ publication and retain deletion fences. Custom stores must explicitly implement
 `create_task_operation` and `task_replay_sources_for_session` before advertising
 support; falling back to ordinary `create_task` would lose these guarantees.
 
+### Calls whose charge isn't known
+
+Under a budget that settles at the provider's charge, a call whose charge isn't known
+counts at its whole reservation. Three full-access routes show and settle such calls:
+
+- `GET /api/budgets/request-charges?scope=app` lists them for one budget key, the oldest
+  first. `key`, `provider`, `request_id`, `include_settled`, `limit` and `cursor` (the
+  `next_cursor` of the page before) are optional.
+- `POST /api/budgets/request-charges/settle` with `reservation_id`, `request_id`, `amount`
+  and `reason` says what one was charged. An `amount` of `null` leaves it at what it holds,
+  for good. The authenticated caller is recorded with the reason. The first amount stays:
+  when the provider or a person gave one before, `changed` is false and the answer has it.
+- `POST /api/budgets/request-charges/ask` with `reservation_id` and `request_id` asks the
+  call's provider now, and answers with the call as it counts then. It answers 409 when the
+  provider gives no answer or isn't registered on this server, and changes nothing.
+
+An unknown call answers 404, and a ledger that keeps no pending charges 501. From the
+command line these are `cayu budget pending`, `settle` and `ask` with `--server-url` or
+`--application`.
+
+A `causal` key and the session ids in the answers are the ones the session routes show, and
+the answers and a new reason go through the application's secret redaction. With `--sqlite` or
+`--postgres` there is no application, so the ledger is shown as it is stored. With
+`--application`, the command signs in to the Agent as you where Cayu Cloud signs people in to
+it. Elsewhere it uses the Agent's operator login, and `settle` says so.
+
 ### Kept knowledge
 
 `GET /api/knowledge` lists active, unexpired entries within the application's

@@ -225,7 +225,12 @@ def _remote(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if args.application is None:
         api, login = open_action_api(args), _Login(None)
     else:
-        api, login = _open_cloud_agent(args)
+        api, login = open_cloud_agent(
+            args.application,
+            context=args.context,
+            timeout_seconds=args.timeout_seconds,
+            wake_timeout_seconds=args.wake_timeout_seconds,
+        )
     try:
         if login.signed_in_as == "operator" and args.output_format != "json":
             note(
@@ -261,7 +266,13 @@ class _Login:
         self.sign_in = sign_in
 
 
-def _open_cloud_agent(args: argparse.Namespace) -> tuple[CayuApi, _Login]:
+def open_cloud_agent(
+    application: str,
+    *,
+    context: Path | None,
+    timeout_seconds: float,
+    wake_timeout_seconds: float,
+) -> tuple[CayuApi, _Login]:
     """The Cloud Agent's Cayu API as the person signed in to `cayu cloud`, through the
     Agent's Cloud sign-in; with its operator login when Cloud signs no person in to it."""
 
@@ -272,14 +283,14 @@ def _open_cloud_agent(args: argparse.Namespace) -> tuple[CayuApi, _Login]:
     from cayu.cli._cloud_auth import CloudAuthError
     from cayu.cli.cloud import CloudCommandError, cloud_client, resolve_application_id
 
-    name = require_durable_clean_nonblank(args.application, "application")
+    name = require_durable_clean_nonblank(application, "application")
     options: dict[str, Any] = {
-        "timeout_seconds": args.timeout_seconds,
-        "wake_timeout_seconds": args.wake_timeout_seconds,
+        "timeout_seconds": timeout_seconds,
+        "wake_timeout_seconds": wake_timeout_seconds,
         "offers_wake_option": True,
     }
     try:
-        client = cloud_client(context=args.context, timeout_seconds=args.timeout_seconds)
+        client = cloud_client(context=context, timeout_seconds=timeout_seconds)
         application_id = resolve_application_id(client, name)
     except (CloudApiError, CloudAuthError, CloudCommandError) as exc:
         raise CayuApiError(exc.category, str(exc)) from None
