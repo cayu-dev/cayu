@@ -99,6 +99,9 @@ if TYPE_CHECKING:
     from cayu.workspaces.base import Workspace
 
 NAMED_CHECK_DECLARATION_BEHAVIOR_VERSION = "1"
+# Names the fields of a result and of its stored output record, not where a preview is
+# cut. It is part of the agent's execution profile and of the stored record, so a new
+# value stops sessions of earlier releases from resuming and their records from matching.
 RUN_CHECK_RESULT_PROJECTION_VERSION = "5"
 DEFAULT_CHECK_MODEL_OUTPUT_BYTES = 16_000
 # Room for the timing fields a completed result gains after projection, and for
@@ -1178,12 +1181,21 @@ def _result_artifacts(structured: Mapping[str, object]) -> list[dict]:
 
 
 def _truncate_utf8(value: str, *, maximum: int) -> tuple[str, bool]:
+    """Keep the start and the end of ``value`` around a marker, within ``maximum`` bytes.
+
+    Test runners print what they collected first and which tests failed last.
+    """
+
     encoded = value.encode("utf-8")
     if len(encoded) <= maximum:
         return value, False
-    marker = _OUTPUT_TRUNCATION_MARKER.encode("utf-8")
-    prefix = encoded[: maximum - len(marker)]
-    return prefix.decode("utf-8", errors="ignore").rstrip() + _OUTPUT_TRUNCATION_MARKER, True
+    # One more byte for the line break between the marker and the end.
+    kept = max(0, maximum - len(_OUTPUT_TRUNCATION_MARKER.encode("utf-8")) - 1)
+    head = encoded[: kept - kept // 2].decode("utf-8", errors="ignore").rstrip()
+    if kept < 2:
+        return head + _OUTPUT_TRUNCATION_MARKER, True
+    tail = encoded[-(kept // 2) :].decode("utf-8", errors="ignore").lstrip("\r\n")
+    return f"{head}{_OUTPUT_TRUNCATION_MARKER}\n{tail}", True
 
 
 async def _store_output_artifact(

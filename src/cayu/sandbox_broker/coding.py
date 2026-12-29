@@ -149,6 +149,7 @@ from cayu.workspaces.revisions import WorkspaceRevisionObservation
 from cayu.workspaces.sources import _source_name
 
 if TYPE_CHECKING:
+    from cayu.artifacts.base import ArtifactStore
     from cayu.knowledge.base import KnowledgeStore
     from cayu.knowledge.scopes import KnowledgeAccessScope
 
@@ -982,11 +983,16 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     profile's admission probes and probes its executables live. The runner's
     evidence then names the profile, which the tools require.
 
+    ``artifact_store`` goes to every session's environment, for the tools that
+    keep or read artifacts: a check or command whose output was cut keeps all
+    of it there. Register the factory with the same store. Without one, a
+    coding product never counts a check with a cut output as passed.
+
     ``knowledge_store`` and ``knowledge_access_scope`` go to every session's
     environment, where ``search_knowledge`` and the other knowledge tools find
     them; the scope defaults to the one bound to the store. Without a store the
-    sessions have no knowledge. Neither enters the sandbox: the tools run in
-    the Agent process.
+    sessions have no knowledge. None of these stores enters the sandbox: the
+    tools run in the Agent process.
 
     ``workspace_repository`` names the workspace source (registered with
     ``CayuApp.register_workspace_source``) that ``source_workspace`` is a Git
@@ -1032,6 +1038,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         workspace_setup_commands: Sequence[str] = (),
         toolchain_profile: CodingToolchainProfile | None = None,
         setup_command_timeout_s: int = DEFAULT_BROKERED_SETUP_COMMAND_TIMEOUT_SECONDS,
+        artifact_store: ArtifactStore | None = None,
         knowledge_store: KnowledgeStore | None = None,
         knowledge_access_scope: KnowledgeAccessScope | None = None,
         workspace_repository: str | None = None,
@@ -1049,13 +1056,18 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             if reuse is None:
                 raise ValueError("reuse_pool needs reuse, which says how sandboxes are kept.")
         # The concrete environment's validation, once, before any allocation.
-        knowledge = Environment(
+        stores = Environment(
             EnvironmentSpec(name="coding"),
+            artifact_store=artifact_store,
             knowledge_store=knowledge_store,
             knowledge_access_scope=knowledge_access_scope,
         )
-        self._knowledge_store = knowledge.knowledge_store
-        self._knowledge_access_scope = knowledge.knowledge_access_scope
+        # Like the knowledge store, it stays out of the configuration fingerprint: it
+        # changes nothing in the sandbox, and a session of a release that ignored the
+        # store it was given must still resume.
+        self._artifact_store = stores.artifact_store
+        self._knowledge_store = stores.knowledge_store
+        self._knowledge_access_scope = stores.knowledge_access_scope
         if not isinstance(source_workspace, LocalWorkspace):
             raise TypeError(
                 "source_workspace must be a LocalWorkspace: durable storage outside the "
@@ -1232,6 +1244,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             "workspace_setup_commands": self.workspace_setup_commands,
             "toolchain_profile": self.toolchain_profile,
             "setup_command_timeout_s": self.setup_command_timeout_s,
+            "artifact_store": self._artifact_store,
             "knowledge_store": self._knowledge_store,
             "knowledge_access_scope": self._knowledge_access_scope,
             "reuse": self.reuse,
@@ -1278,6 +1291,12 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                 "rebuilt over another source would behave differently."
             )
         return factory
+
+    @property
+    def configured_artifact_store(self) -> ArtifactStore | None:
+        """The artifact store every session's environment carries, if any."""
+
+        return self._artifact_store
 
     @property
     def configured_knowledge_store(self) -> KnowledgeStore | None:
@@ -1501,6 +1520,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                     source_copy_authority=source_copy_authority,
                     dependency_installer=installer,
                 ),
+                artifact_store=self._artifact_store,
                 knowledge_store=self._knowledge_store,
                 knowledge_access_scope=self._knowledge_access_scope,
             )
@@ -2473,12 +2493,10 @@ def brokered_coding_backend(context: Any) -> Any:
     def build_factory(
         source_workspace: LocalWorkspace,
         *,
-        artifact_store: Any = None,
+        artifact_store: ArtifactStore | None = None,
         knowledge_store: KnowledgeStore | None = None,
         knowledge_access_scope: KnowledgeAccessScope | None = None,
     ) -> BrokeredSandboxCodingEnvironmentFactory:
-        # The artifact store is registered with the app; sandboxes never hold it.
-        del artifact_store
         factory = BrokeredSandboxCodingEnvironmentFactory(
             broker=broker,
             source_workspace=source_workspace,
@@ -2494,6 +2512,8 @@ def brokered_coding_backend(context: Any) -> Any:
             memory_mib=options.memory_mib,
             npm_packages=npm_packages,
             reuse=options.reuse,
+            # For the tools, which run in the Agent process; the sandbox never holds it.
+            artifact_store=artifact_store,
             knowledge_store=knowledge_store,
             knowledge_access_scope=knowledge_access_scope,
         )

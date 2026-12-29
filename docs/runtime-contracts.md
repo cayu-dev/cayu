@@ -16745,7 +16745,7 @@ recovered result returns the live output unchanged. Recovery has no invocation r
 redact with, so it never cuts output again: if the application has since
 lowered the bound, a recovered result that no longer fits omits both output
 previews (`recovered_output_omitted=true`) and keeps its other evidence.
-`run_check` shortens its output previews, as
+`run_check` shortens its output previews to their start and end, as
 `max_model_output_bytes` would, before it journals a result, so the encoding
 and truncation fields stay accurate, the full output stays in its output
 artifact, and a recovered result fits like the live one. `apply_patch` shrinks

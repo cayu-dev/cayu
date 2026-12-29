@@ -23,6 +23,7 @@ from tests.core.test_human_review import identity
 from tests.core.test_workspace_mutation_receipts import _SingleToolProvider
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
+from cayu.artifacts import LocalArtifactStore
 from cayu.egress.sandbox_coding import SandboxWorkspaceTransferLimits
 from cayu.environments import (
     EnvironmentFactoryReleaseAction,
@@ -992,6 +993,33 @@ def test_copy_back_reads_only_the_files_the_session_changed(tmp_path: Path) -> N
     assert os.access(source / "run.sh", os.X_OK)
     assert broker.copy_outs == 1
     assert broker.live() == []
+
+
+def test_the_factory_gives_each_session_its_artifact_store(tmp_path: Path) -> None:
+    source = _project(tmp_path)
+    broker = FakeBroker(tmp_path / "cloud")
+    store = LocalArtifactStore(tmp_path / "artifacts", store_id="app-artifacts")
+
+    async def scenario():
+        factory = _factory(broker, source, artifact_store=store)
+        elsewhere = factory.with_source_workspace(factory.source_workspace)
+        for each in (factory, elsewhere):
+            assert each.configured_artifact_store is store
+            result = await each.create(_request())
+            assert result.environment.artifact_store is store
+            await result.release(EnvironmentFactoryReleaseAction.DISCARD)
+
+        plain = _factory(broker, source)
+        assert plain.configured_artifact_store is None
+        # Sessions started when the backend ignored its store must resume with it.
+        assert plain.execution_profile_identity == factory.execution_profile_identity
+        result = await plain.create(_request("plain"))
+        assert result.environment.artifact_store is None
+        await result.release(EnvironmentFactoryReleaseAction.DISCARD)
+
+    asyncio.run(scenario())
+    with pytest.raises(TypeError, match="artifact_store must be an ArtifactStore"):
+        _factory(broker, source, artifact_store=object())
 
 
 def test_the_factory_gives_each_session_its_knowledge_store_and_scope(tmp_path: Path) -> None:

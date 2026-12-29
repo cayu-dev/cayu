@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -56,6 +57,7 @@ from cayu.environments import (
     register_coding_environment,
     select_coding_backend,
 )
+from cayu.messages import ToolResultPart
 from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.runners import DockerImageIdentity
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
@@ -81,6 +83,7 @@ from cayu.tools import (
     WriteFileTool,
     named_checks_from_toolchain,
 )
+from cayu.vaults.redaction import REDACTED_SECRET, SecretRedactor
 from cayu.workspaces import LocalWorkspace
 
 _LIVE_ENVIRONMENT = "CAYU_RUN_DOCKER_TOOLCHAIN_LIVE"
@@ -96,7 +99,7 @@ _TOOLS = {
 }
 
 
-def _profile() -> CodingToolchainProfile:
+def _profile(check_output_bytes: int = 4096) -> CodingToolchainProfile:
     return CodingToolchainProfile(
         profile_id="conformance",
         revision="1",
@@ -110,7 +113,7 @@ def _profile() -> CodingToolchainProfile:
                 executable="/opt/tools/bin/check",
                 max_arguments=0,
                 timeout_seconds=20,
-                max_output_bytes=4096,
+                max_output_bytes=check_output_bytes,
             ),
             CodingCommandAuthority(
                 selector="show",
@@ -554,6 +557,7 @@ async def _run_product(
     provider: Any = None,
     required_checks: tuple[str, ...] = ("check",),
     extra_tools: tuple[Tool, ...] = (),
+    secret_redactor: SecretRedactor | None = None,
 ) -> tuple[CodingProductPublication, CodingProductPublication, bytes]:
     """Run one product task on ``backend``, then ask for it again: the second is a recovery."""
 
@@ -565,6 +569,7 @@ async def _run_product(
         enable_logging=False,
         session_store=InMemorySessionStore(),
         task_store=InMemoryTaskStore(),
+        secret_redactor=secret_redactor,
     )
     app.register_provider(provider, default=True)
     register_coding_environment(
@@ -692,11 +697,14 @@ def _assert_patch_ready(
 
 
 def _run_brokered_product(
-    tmp_path: Path, **options: Any
+    tmp_path: Path, *, check: str | None = None, check_output_bytes: int = 4096, **options: Any
 ) -> tuple[tuple[CodingProductPublication, CodingProductPublication, bytes], Path]:
     broker = FakeBroker(tmp_path / "cloud")
     broker.catalog.add("release")
-    broker.guest_paths["/opt/tools"] = _tools(tmp_path)
+    tools = _tools(tmp_path)
+    if check is not None:
+        (tools / "bin" / "check").write_text(check, encoding="utf-8")
+    broker.guest_paths["/opt/tools"] = tools
     broker.image_identities["release"] = {
         "name": "release",
         "content_digest": "sha256:" + "d" * 64,
@@ -705,7 +713,7 @@ def _run_brokered_product(
     }
     source = _product_source(tmp_path)
     backend = select_coding_backend(
-        toolchain_profile=_profile(),
+        toolchain_profile=_profile(check_output_bytes),
         options={
             "cayu-cloud": BrokeredCodingBackendOptions(broker=broker.client(), image="release")
         },
@@ -746,6 +754,79 @@ def test_brokered_sandbox_delivers_after_corrected_refused_calls(tmp_path: Path)
     published, root = _run_brokered_product(tmp_path, provider=_refused_then_fixed())
 
     _assert_refusals_kept(_assert_patch_ready(published, root))
+
+
+#: More than a model preview keeps (16,000 bytes), with what matters printed last.
+_LONG_CHECK = """#!/bin/sh
+echo 'collected 3000 items with secret-token-value'
+i=0
+while [ $i -lt 1500 ]; do echo "tests/test_$i.py ........ é"; i=$((i + 1)); done
+echo '{last}'
+exit {code}
+"""
+
+
+class _RecordingProvider(_ProductProvider):
+    """Keeps the result of each check as the model reads it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.check_results: list[str] = []
+
+    async def stream(self, request: ModelRequest):
+        self.check_results = [
+            part.content
+            for message in request.messages
+            for part in message.content
+            if isinstance(part, ToolResultPart) and part.tool_name == "run_check"
+        ]
+        async for event in super().stream(request):
+            yield event
+
+
+@pytest.mark.parametrize(
+    ("last", "code", "state"),
+    [
+        ("3000 passed in 9.99s", 0, CodingProductState.PATCH_READY_FOR_DELIVERY),
+        ("FAILED tests/test_7.py::test_it", 1, CodingProductState.CHECKS_FAILED),
+    ],
+    ids=["passing", "failing"],
+)
+def test_brokered_sandbox_keeps_a_long_check_output_whole(
+    tmp_path: Path, last: str, code: int, state: CodingProductState
+) -> None:
+    provider = _RecordingProvider()
+    published, root = _run_brokered_product(
+        tmp_path,
+        check=_LONG_CHECK.format(last=last, code=code),
+        check_output_bytes=200_000,
+        provider=provider,
+        secret_redactor=SecretRedactor(["secret-token-value"]),
+    )
+
+    publication, recovered, _ = published
+    candidate = publication.candidate
+    assert candidate.state is state, candidate.model_dump_json(indent=2)
+    assert recovered == publication
+    if code == 0:
+        _assert_patch_ready(published, root)
+    (check,) = candidate.checks
+    assert (check.exit_code, check.settled_pass) == (code, code == 0)
+    assert check.stdout_projection_truncated and not check.stdout_runner_truncated
+    assert check.output_artifact_status == "stored" and check.output_artifact is not None
+    stored = asyncio.run(
+        LocalArtifactStore(tmp_path / "artifacts", store_id="conformance-artifacts").read_bytes(
+            check.output_artifact.artifact_id
+        )
+    )
+    # As on every backend, a registered secret never reaches the store.
+    first = f"collected 3000 items with {REDACTED_SECRET}"
+    lines = [f"tests/test_{i}.py ........ é" for i in range(1500)]
+    assert json.loads(stored.content)["stdout"] == "\n".join([first, *lines, last, ""])
+    # The model reads both ends of it, within the limit.
+    (seen,) = provider.check_results
+    assert first in seen and last in seen
+    assert len(seen.encode()) < 17_000
 
 
 def test_a_question_to_the_user_ends_as_human_input_required(tmp_path: Path) -> None:

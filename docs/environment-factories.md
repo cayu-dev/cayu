@@ -1148,6 +1148,13 @@ same `Dockerfile.coding`. Until the install builds that image for the Agent,
 a catalog image without the project's dependencies fails
 admission with a code naming what is missing.
 
+Pass `artifact_store=store`, and register the factory with the same store, to
+keep what doesn't fit a tool result: the whole output of a check or command that
+was cut, a patch's full manifest, large workspace receipts. The tools write it in
+the Agent process; the sandbox never holds the store or its credentials.
+`register_coding_environment(..., artifact_store=store)` does both. A coding
+product needs it to count a check with a cut output as passed.
+
 ### Hold a brokered sandbox yourself
 
 `open_brokered_sandbox` gives code outside a session one sandbox of its own: it creates

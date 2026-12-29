@@ -1006,6 +1006,31 @@ def test_run_check_bounds_model_output_and_retains_captured_log_as_artifact(tmp_
     assert result.structured["output_sha256"].startswith("sha256:")
 
 
+@pytest.mark.parametrize("limit", [33, 34, 35, 36, 37, 64, 1_000])
+def test_a_cut_output_keeps_its_start_and_end_within_the_limit(limit: int) -> None:
+    text = "é" * 600 + "FAILED tests/test_a.py::test_é"
+
+    preview, truncated = named_checks._truncate_utf8(text, maximum=limit)
+
+    marker = "\n[check output preview truncated]"
+    assert truncated is True
+    assert len(preview.encode("utf-8")) <= limit
+    head, _, tail = preview.partition(marker)
+    assert text.startswith(head)
+    assert text.endswith(tail.removeprefix("\n"))
+    if limit >= 64:
+        assert head and tail.endswith("::test_é")
+    assert named_checks._truncate_utf8("é", maximum=limit) == ("é", False)
+
+
+def test_the_result_version_stays_what_earlier_releases_stored() -> None:
+    # A new value would stop their sessions from resuming and their records from matching.
+    material = RunCheckTool(
+        checks=[_check()], command_policy=_policy()
+    )._execution_profile_material()
+    assert material["result_projection_version"] == "5"
+
+
 def test_named_check_and_tool_profile_identity_is_canonical_and_behavior_sensitive() -> None:
     format_check = _check("format", command=ExecCommand.process("ruff", "format", "--check"))
     test_check = _check("test")

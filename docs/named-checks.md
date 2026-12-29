@@ -64,8 +64,9 @@ the workspace. Timeout and cancellation remain error results. Runner cleanup
 evidence is retained separately as `workspace_mutation_settlement`.
 
 Runner capture is capped by the check's `max_output_bytes`. The model projection
-has an additional per-stream bound. When that smaller projection truncates and
-an `ArtifactStore` is configured, Cayu stores the captured redacted stdout and
+has an additional per-stream bound; a longer stream keeps its start and its end,
+where test runners name what failed, around a marker. When that smaller
+projection truncates and an `ArtifactStore` is configured, Cayu stores the captured redacted stdout and
 stderr as a session-scoped JSON artifact with digest metadata; the structured result
 retains previews, independent runner/projection truncation flags, byte totals
 when authoritative, the output digest, and artifact status.
