@@ -779,6 +779,9 @@ def process(request, tmp_path):
 # attempt, how the first attempt ends, and what it still asks a person.
 LOST = [
     pytest.param("answer", "none", "model", False, NEXT, "interrupted", [], id="model call"),
+    pytest.param(
+        "answer", "none", "model.completed", False, SAME, "completed", [], id="answer stored"
+    ),
     pytest.param("post", "none", "effect", False, NEXT, "interrupted", [], id="no effect"),
     pytest.param("post", "idempotent", "effect", False, NEXT, "interrupted", [], id="idempotent"),
     pytest.param(
@@ -793,6 +796,16 @@ LOST = [
     ),
     pytest.param(
         "answer", "none", "model", True, NEXT, "failed", [], id="model call, no environment"
+    ),
+    pytest.param(
+        "answer",
+        "none",
+        "model.completed",
+        True,
+        NEXT,
+        "failed",
+        [],
+        id="answer stored, no environment",
     ),
     pytest.param("post", "none", "effect", True, NEXT, "failed", [], id="no effect, no env"),
     pytest.param("post", "idempotent", "effect", True, NEXT, "failed", [], id="idempotent, no env"),

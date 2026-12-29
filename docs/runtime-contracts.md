@@ -2745,7 +2745,18 @@ worker left holding sessions `running`, such as one a deploy replaced mid-run. E
 gone (as for `close_session` below) and whose tasks are all terminal is recovered as
 `recover_abandoned_sessions` recovers it: left `interrupted`, with
 `pending_tool_effect` (an inbox recovery item) when a call it was running has an
-unknown outcome. Where its environment isn't registered, it fails as abandoned
+unknown outcome. When the session's environment is registered and the last stored
+model step already ended the turn (a plain text answer, validated structured
+output, or a completing tool result), orphan reconciliation instead finishes the
+turn, commits `completed`, and runs `after_session_completed` runtime hooks,
+unless the run had loop policies (registered with the application or agent, or
+passed with the request), native structured output does not validate or a
+structured-output repair is due, post-model run limits or budgets were reached,
+a message is queued behind the answer, a stop was requested or an attached task
+is not terminal, a workspace copy-back is owed, or the execution profile changed
+in more than the runtime build (in which cases recovery interrupts, abandons, or
+refuses as before; a recorded final tool still completes through its final-tool
+replay path when the engine can finalize it). Where its environment isn't registered, it fails as abandoned
 instead when it has no retained gate or foreground-child obligation, through the
 same fenced transition a close without the environment uses,
 with reason `orphaned_session_reconciled` and action `abandoned_orphaned_run` (or
@@ -11744,7 +11755,9 @@ two callers runs an attempt. The other one gets `RunOnceSessionNotFinished`.
   `CayuApp.reconcile_orphaned_sessions`, without its inactivity window: only
   when the store attests that its execution owner is lost, or when its committed
   outcome was never published and no live owner is publishing it. Settling fences
-  the old run. The stored outcome is then read again.
+  the old run; when the lost attempt already stored its final answer and none of
+  the orphan-reconciliation exceptions above hold, settling finishes that attempt
+  as `completed` and returns its answer without another model call. The stored outcome is then read again.
 - Without that evidence (a live owner, a `PENDING` session, a session store without
   execution leases) it raises `RunOnceSessionNotFinished`, and no attempt starts. So it
   does while another process, such as a worker's own sweep, is settling that session.

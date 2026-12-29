@@ -770,6 +770,7 @@ def _interaction_transition_replay_is_authoritatively_rejected(
     """Return whether retry cannot reconcile the rejected transition."""
 
     from cayu.runtime._session_steering import SessionSteeringBoundaryReached
+    from cayu.sessions.messaging import SessionQueuedMessagesPending
 
     leaves = tuple(
         candidate
@@ -777,7 +778,15 @@ def _interaction_transition_replay_is_authoritatively_rejected(
         if not isinstance(candidate, BaseExceptionGroup)
     )
     return bool(leaves) and all(
-        isinstance(leaf, (SessionStatusConflict, SessionSteeringBoundaryReached)) for leaf in leaves
+        isinstance(
+            leaf,
+            (
+                SessionStatusConflict,
+                SessionSteeringBoundaryReached,
+                SessionQueuedMessagesPending,
+            ),
+        )
+        for leaf in leaves
     )
 
 
@@ -2481,6 +2490,7 @@ class SessionFinalization:
         environment_name: str | None,
         to_status: SessionStatus,
         only_if_no_queued_messages: bool = False,
+        abort_if_queued_messages: bool = False,
         from_statuses: set[SessionStatus] | None = None,
         recovered_active_through: datetime | None = None,
         observed_at: datetime | None = None,
@@ -2886,8 +2896,9 @@ class SessionFinalization:
         if (
             owed_outcome is not None
             and OUTCOME_SESSION_STATUS[owed_outcome.outcome] is to_status
-            # A recovered continuation keeps its claim's own terminal path.
-            and expected_recovery_claim_id is None
+            # A recovered continuation keeps its claim's own terminal path unless
+            # the recovery path explicitly installs its owed outcome decision.
+            and (expected_recovery_claim_id is None or owed_outcome.install_under_recovery_claim)
             # An outcome another owner already elected keeps its own decision.
             and invocation_terminal_decision_from_checkpoint(outcome_checkpoint) is None
         ):
@@ -2975,7 +2986,11 @@ class SessionFinalization:
         replay_deadline: float | None = None
         loop = asyncio.get_running_loop()
         for attempt in range(_INTERACTION_TRANSITION_REPLAY_MAX_ATTEMPTS):
-            if settlement_command is not None and expected_recovery_claim_id is None:
+            if (
+                settlement_command is not None
+                and expected_recovery_claim_id is None
+                and not abort_if_queued_messages
+            ):
                 transition_awaitable = self.session_store.apply_invocation_lifecycle_command(
                     settlement_command
                 )
@@ -2992,6 +3007,8 @@ class SessionFinalization:
                     "terminal_decision": replay_transition.terminal_decision,
                     "expected_recovery_claim_id": expected_recovery_claim_id,
                 }
+                if abort_if_queued_messages:
+                    transition_kwargs["abort_if_queued_messages"] = True
                 if replay_transition.checkpoint_mutation is not None:
                     transition_kwargs["checkpoint_mutation"] = replay_transition.checkpoint_mutation
                 if settlement_command is not None:

@@ -73,6 +73,7 @@ class OwedOutcome:
     terminal_event: Event
     turn_completed_payload: dict[str, Any] | None = None
     finalization_marker: dict[str, Any] | None = None
+    install_under_recovery_claim: bool = False
 
     def __post_init__(self) -> None:
         if self.terminal_event.type not in OUTCOME_SESSION_EVENT.values():

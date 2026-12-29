@@ -436,8 +436,12 @@ The first attempt has the id you gave, the next ones `ID~attempt-2`,
   same call.
 - Its worker is gone: Cayu has proof when the worker's lease on the session has
   lapsed or its process has died. `run_once` settles that session, so the old
-  worker can't write to it any more, and starts the next one. If it had completed
-  just before, its answer is returned instead.
+  worker can't write to it any more. If the lost worker had already stored its
+  final answer (plain text, validated structured output, or a completing tool
+  result) and no loop policies, queued messages, stop request, or workspace
+  copy-back stand in the way, settling finishes that attempt as completed and
+  returns its answer without another model call; otherwise `run_once` starts the
+  next attempt. If it had completed just before, its answer is returned instead.
 - It is still running, nothing proves that its worker is gone, or another process is
   settling it at that moment (`cayu worker` does so when it starts):
   `RunOnceSessionNotFinished`, and no other attempt starts. Ask again later: a

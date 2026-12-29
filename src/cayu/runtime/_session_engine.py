@@ -7890,6 +7890,7 @@ class SessionEngine(BeforeStopPolicies):
                 if (
                     not background_provider_operation
                     and tool_completion is None
+                    and not budget_limits
                     and not isinstance(execution_to_wait, _ExternalExecutionToWait)
                     and not retain_completion_controls
                 ):

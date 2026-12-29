@@ -92,7 +92,10 @@ from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
-from cayu.runtime._abandoned_session_recovery import orphan_reconciliation_mark
+from cayu.runtime._abandoned_session_recovery import (
+    orphan_reconciliation_mark,
+    reconciles_orphan,
+)
 from cayu.runtime._abandoned_tool_result_publication import (
     AbandonedToolResults,
     publish_abandoned_tool_results,
@@ -158,6 +161,7 @@ from cayu.runtime._model_completion_contracts import (
 from cayu.runtime._model_completion_recovery import (
     ModelCompletionRecovery,
 )
+from cayu.runtime._orphan_final_answer import complete_orphaned_final_answer
 from cayu.runtime._pending_profile_adoption import CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES
 from cayu.runtime._pending_tool_round_recovery import (
     PendingToolRoundRecovery,
@@ -283,6 +287,7 @@ from cayu.runtime.provider_operations import (
     provider_operation_duplicate_request_risk,
     provider_operation_resolution_outcome_event_id,
 )
+from cayu.runtime.tool_completion import ToolCompletionResult
 from cayu.sessions import _completion_finalization as completion_finalization
 from cayu.sessions import _model_completion_publication as model_completion_publication
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
@@ -5265,6 +5270,47 @@ class IncompleteSessionRecovery:
             ),
         )
 
+    async def _closed_round_completion(
+        self,
+        session: Session,
+        boundary,
+        semantics,
+        invocation_context: InvocationContext,
+        registered_agent: runtime_records.RegisteredAgentState,
+    ) -> tuple[bool, ToolCompletionResult | None]:
+        """Whether a recovered closed tool round completed its turn, and any final-tool result."""
+
+        stage = boundary.completed_stage
+        assert stage is not None
+        structured = await self._model_completion_recovery.load_closed_structured_output_events(
+            session,
+            stage,
+            invocation_context,
+            boundary.closed_tool_receipt,
+            expected_spec=semantics.structured_output,
+        )
+        if any(event.type is EventType.STRUCTURED_OUTPUT_VALIDATED for event in structured):
+            return True, None
+        policy = semantics.tool_completion
+        if policy is not None:
+            policy = await load_recorded_tool_completion_policy(
+                self._session_store,
+                session,
+                execution_profile=invocation_context.profile,
+                max_steps=semantics.max_steps,
+                limits=semantics.limits,
+                retry_policy=semantics.retry_policy,
+                context=semantics,
+            )
+        completion = await recorded_tool_completion_result(
+            self._session_store,
+            session,
+            policy=policy,
+            execution_profile=invocation_context.profile,
+            registered_agent=registered_agent,
+        )
+        return completion is not None, completion
+
     async def _closed_round_completes_turn(
         self,
         session: Session,
@@ -5280,25 +5326,10 @@ class IncompleteSessionRecovery:
         round is followed by another model step.
         """
 
-        stage = boundary.completed_stage
-        assert stage is not None
-        structured = await self._model_completion_recovery.load_closed_structured_output_events(
-            session,
-            stage,
-            invocation_context,
-            boundary.closed_tool_receipt,
-            expected_spec=semantics.structured_output,
+        completes, _ = await self._closed_round_completion(
+            session, boundary, semantics, invocation_context, registered_agent
         )
-        if any(event.type is EventType.STRUCTURED_OUTPUT_VALIDATED for event in structured):
-            return True
-        completion = await recorded_tool_completion_result(
-            self._session_store,
-            session,
-            policy=semantics.tool_completion,
-            execution_profile=invocation_context.profile,
-            registered_agent=registered_agent,
-        )
-        return completion is not None
+        return completes
 
     async def _recover_incomplete_session(
         self,
@@ -6244,6 +6275,55 @@ class IncompleteSessionRecovery:
                         f"statuses={','.join(statuses)})."
                     ),
                 )
+
+        if reconciles_orphan(session):
+            orphan_completed = await complete_orphaned_final_answer(
+                session_store=self._session_store,
+                task_store=self._task_store,
+                environment_lifecycle=self._environment_lifecycle,
+                session_finalization=self._session_finalization,
+                pending_tool_round_recovery=self._pending_tool_round_recovery,
+                recovery_ownership=self._recovery_ownership,
+                terminal_event_publication=self._terminal_events,
+                run_limit_controller=self._run_limit_controller,
+                event_writer=self._event_writer,
+                secret_redactor=self._secret_redactor,
+                clock=self._clock,
+                app_loop_policies=self._loop_policies,
+                closed_round_completion=self._closed_round_completion,
+                external_cleanup=external_cleanup,
+                session=session,
+                previous_status=previous_status,
+                checkpoint=checkpoint,
+                registered_agent=registered_agent,
+                registered_provider=registered_provider,
+                registered_environment=registered_environment,
+                budget_policy=budget_policy,
+                environment_name=environment_name,
+                invocation_context=invocation_context,
+                claim_id=claim_id,
+                model_boundary=model_boundary,
+                pending_approval=pending_approval,
+                pending_user_input=pending_user_input,
+                pending_tool_round=pending_tool_round,
+                pending_wake=pending_wake,
+                actions=actions,
+                events=events,
+            )
+            if orphan_completed is not None:
+                return orphan_completed
+            session = await self._recovery_ownership.require_session(session.id)
+            checkpoint = await self._session_store.load_checkpoint(session.id)
+            pending_approval = pending_approval_reader.pending_approval_from_checkpoint(checkpoint)
+            pending_user_input, _ = user_input_lifecycle_authority_from_checkpoint(
+                checkpoint,
+                redactor=self._secret_redactor,
+                consume_on_rejection=True,
+                current_run_epoch=session.run_epoch,
+                runtime_session=session,
+            )
+            pending_tool_round = pending_round_reader.pending_tool_round_from_checkpoint(checkpoint)
+            pending_wake = pending_session_wake_from_checkpoint(checkpoint)
 
         if (
             # Stopping an external wait recovers its session by interruption only: it

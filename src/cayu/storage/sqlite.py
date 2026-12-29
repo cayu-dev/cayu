@@ -5030,6 +5030,7 @@ class SQLiteSessionStore(
         from_statuses: set[SessionStatus],
         to_status: SessionStatus,
         only_if_no_queued_messages: bool = False,
+        abort_if_queued_messages: bool = False,
         model_completion_stage_settlement: ModelCompletionStageSettlementRequest | None = None,
         checkpoint_mutation: dict[str, Any] | None = None,
         terminal_event: Event | None = None,
@@ -5069,6 +5070,10 @@ class SQLiteSessionStore(
         allowed_statuses = set(transition.from_statuses)
         target_status = transition.to_status
         conditional = transition.only_if_no_queued_messages
+        if type(abort_if_queued_messages) is not bool:
+            raise TypeError("abort_if_queued_messages must be a bool.")
+        if abort_if_queued_messages and not conditional:
+            raise ValueError("abort_if_queued_messages requires only_if_no_queued_messages=True.")
         settlement_request = transition.model_completion_stage_settlement
         checkpoint_mutation_request = transition.checkpoint_mutation
         copied_terminal_event = transition.terminal_event
@@ -5264,6 +5269,10 @@ class SQLiteSessionStore(
                             (session_id,),
                         ).fetchone()
                         is not None
+                    )
+                if queued and abort_if_queued_messages:
+                    raise SessionQueuedMessagesPending(
+                        f"Session {session_id!r} has queued messages pending."
                     )
                 from cayu.runtime._session_steering import (
                     interaction_completion_steering_key,

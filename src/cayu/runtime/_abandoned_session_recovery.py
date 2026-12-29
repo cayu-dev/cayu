@@ -184,20 +184,22 @@ def abandoned_execution_takeover(session: Session) -> bool:
     )
 
 
+def reconciles_orphan(session: Session) -> bool:
+    """Whether recovering ``session`` is the reconciliation of an orphan."""
+
+    current = _ABANDONED_EXECUTION.get()
+    return (
+        current is not None and current.reconciles_orphan and abandoned_execution_takeover(session)
+    )
+
+
 def orphan_reconciliation_mark(session: Session) -> dict[str, Any]:
     """What only the reconciliation of an orphan adds to the interruption it writes.
 
     A recovery's ``reason`` and ``metadata`` are its caller's words and prove nothing.
     """
 
-    current = _ABANDONED_EXECUTION.get()
-    if (
-        current is None
-        or not current.reconciles_orphan
-        or not abandoned_execution_takeover(session)
-    ):
-        return {}
-    return {ORPHAN_RECONCILED_FIELD: True}
+    return {ORPHAN_RECONCILED_FIELD: True} if reconciles_orphan(session) else {}
 
 
 def abandoned_attached_task_takeover(session: Session) -> bool:
