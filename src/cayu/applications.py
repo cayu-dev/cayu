@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import mimetypes
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -49,6 +48,7 @@ from cayu._application_environment_maintenance import (
 )
 from cayu._application_environment_registry import ApplicationEnvironmentRegistry
 from cayu._application_execution_snapshots import ExecutionSnapshotEntrances
+from cayu._application_file_attachments import FileAttachmentEntrances
 from cayu._application_fork_workspaces import ForkWorkspaceEntrances
 from cayu._application_human_review import HumanReviewEntrances
 from cayu._application_managed_settings import ManagedSettingsEntrances
@@ -116,12 +116,8 @@ from cayu.artifacts._images import ImageDecodePolicy
 from cayu.artifacts._settlement import late_artifact_writes
 from cayu.artifacts.attachments import (
     FileAttachment,
-    FileAttachmentKind,
-    file_attachment,
-    validate_file_attachment_bytes,
-    validate_file_attachment_content_type,
 )
-from cayu.artifacts.base import ArtifactScope, ArtifactStore
+from cayu.artifacts.base import ArtifactStore
 from cayu.artifacts.resources import (
     LocalArtifactResourceOwner,
     ResourceOwnerUnavailable,
@@ -346,7 +342,6 @@ from cayu.mcp.tools import (
     McpToolsetRefreshResult,
 )
 from cayu.messages import (
-    FilePart,
     Message,
     PeerContentPart,
 )
@@ -493,7 +488,6 @@ from cayu.runtime._session_control import (
 from cayu.runtime._session_drives import decision_under_way
 from cayu.runtime._session_engine import (
     SessionEngine,
-    _environment_name,
 )
 from cayu.runtime._session_execution_presence import process_owner_id
 from cayu.runtime._session_finalization import SessionFinalization
@@ -1012,6 +1006,7 @@ class CayuApp(
     SessionRolloverEntrances,
     NoticeEntrances,
     ForkWorkspaceEntrances,
+    FileAttachmentEntrances,
 ):
     """Application runtime for registered specialists, providers, and session state."""
 
@@ -6962,97 +6957,6 @@ class CayuApp(
     def get_environment_factory(self, name: str | None = None) -> EnvironmentFactory:
         return self._environment_registry.get_factory(name)
 
-    @_tracked_entrance
-    async def attach_file(
-        self,
-        content: bytes,
-        *,
-        filename: str,
-        kind: FileAttachmentKind | str,
-        content_type: str | None = None,
-        environment_name: str | None = None,
-        scope: ArtifactScope = ArtifactScope.SESSION,
-        session_id: str | None = None,
-        agent_name: str | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> FilePart:
-        """Save a file to the artifact store and return a user-prompt `FilePart` referencing it.
-
-        Attach the returned part to a user `Message` alongside text; the runtime inlines the file
-        into the provider request on the turn it is attached (and re-enforces the per-file/per-request
-        limits). `kind` is `"image"` (jpeg/png/gif/webp) or `"document"` (pdf). For a session-scoped
-        attachment, pass the same `session_id` you will use in the `RunRequest`.
-
-        The bytes are parsed to confirm they are a valid image/PDF whose detected format matches the
-        declared/inferred content type before being stored, which requires the optional file
-        dependencies (`cayu[files]`); without them this raises. The
-        (default or named) environment registration must expose an artifact store. For a
-        factory-backed environment, pass the durable store to
-        `register_environment_factory(..., artifact_store=...)`; `attach_file` uses that stable
-        handle without materializing a session environment.
-        """
-        if type(content) is not bytes:
-            raise TypeError("attach_file content must be bytes.")
-        if not content:
-            raise ValueError("attach_file content cannot be empty.")
-        if len(content) > self._max_file_attachment_bytes:
-            raise ValueError(
-                "File exceeds the prompt attachment byte limit: "
-                f"{len(content)} > {self._max_file_attachment_bytes}"
-            )
-        resolved_kind = FileAttachmentKind(kind)
-        if content_type is None:
-            guessed_type, guessed_encoding = mimetypes.guess_type(filename)
-            if guessed_encoding is not None:
-                raise ValueError(
-                    f"Cannot infer a content type for {filename!r} (encoding {guessed_encoding!r}); "
-                    "pass content_type explicitly."
-                )
-            content_type = guessed_type
-        if content_type is None:
-            raise ValueError(
-                f"Could not infer a content type for {filename!r}; pass content_type explicitly."
-            )
-        resolved_content_type = require_clean_nonblank(content_type, "content_type")
-        validate_file_attachment_content_type(
-            kind=resolved_kind,
-            content_type=resolved_content_type,
-        )
-        await asyncio.to_thread(
-            validate_file_attachment_bytes,
-            kind=resolved_kind,
-            content=content,
-            content_type=resolved_content_type,
-            image_decode_limits=self._image_decode_policy.as_dict(),
-        )
-        registered_environment = self._get_registered_environment(environment_name)
-        artifact_store = _artifact_store(registered_environment)
-        if artifact_store is None:
-            raise RuntimeError(
-                "attach_file requires an environment registration with an artifact store; "
-                "pass artifact_store when registering a factory-backed environment."
-            )
-        artifact = await artifact_store.put_bytes(
-            content,
-            filename=filename,
-            content_type=resolved_content_type,
-            scope=scope,
-            session_id=session_id,
-            agent_name=agent_name,
-            environment_name=_environment_name(registered_environment),
-            metadata=metadata,
-        )
-        return FilePart(
-            attachment=file_attachment(
-                artifact_id=artifact.id,
-                kind=resolved_kind,
-                filename=artifact.filename,
-                content_type=artifact.content_type,
-                size_bytes=artifact.size_bytes,
-                metadata=artifact.metadata,
-            )
-        )
-
     def _get_registered_provider(
         self, name: str | None = None
     ) -> runtime_records.RegisteredProvider:
@@ -9995,9 +9899,3 @@ class CayuApp(
         event_batches.validate_workflow_event_batch(events, allow_cayu_internal=False)
         emitted = await self._event_writer.emit_many(session_id, events)
         return [await self._project_emitted_event_for_public_api(event) for event in emitted]
-
-
-def _artifact_store(registered_environment: runtime_records.RegisteredEnvironment | None) -> Any:
-    if registered_environment is None:
-        return None
-    return registered_environment.environment.artifact_store

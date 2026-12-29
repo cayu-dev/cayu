@@ -1,4 +1,7 @@
 {
+  "cayu._application_file_attachments:validate_file_attachment_bytes": [
+    "FileAttachmentEntrances.attach_file"
+  ],
   "cayu._application_registration:validate_process_isolated_tool_registration": [
     "_validate_registered_tool"
   ],
@@ -50,9 +53,6 @@
   ],
   "cayu.applications:current_runtime_build_provenance": [
     "CayuApp.__init__"
-  ],
-  "cayu.applications:validate_file_attachment_bytes": [
-    "CayuApp.attach_file"
   ],
   "cayu.artifacts._images:MAX_IMAGE_DECODED_BYTES": [
     "effective_image_decode_policy"

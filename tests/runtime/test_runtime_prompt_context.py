@@ -13,7 +13,7 @@ from tests.runtime.runtime_environment_support import RecordingEnvironmentFactor
 from tests.runtime.runtime_provider_support import FakeProvider
 from tests.runtime.runtime_session_support import collect_events
 
-import cayu.applications as runtime_app_module
+import cayu._application_file_attachments as file_attachments_module
 import cayu.runtime._model_step_executor as model_step_executor_module
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
@@ -552,7 +552,7 @@ def test_attach_file_runs_byte_validation_off_event_loop(tmp_path, monkeypatch):
         validation_threads.append(threading.get_ident())
 
     monkeypatch.setattr(
-        runtime_app_module,
+        file_attachments_module,
         "validate_file_attachment_bytes",
         record_validation,
     )
