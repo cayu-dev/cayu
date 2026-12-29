@@ -1633,6 +1633,8 @@ async def _run_external_agent(
                         and candidate.worker_id == request.task_worker_id
                     ):
                         settling_task = candidate
+                # An unattached caller-created task stays untouched because this run
+                # never acquired ownership; an implicit task is created and settled here.
                 # Worker cancellation settlement belongs to the worker (including
                 # restartable shutdown and operator cancellation).
                 if settling_task is not None:

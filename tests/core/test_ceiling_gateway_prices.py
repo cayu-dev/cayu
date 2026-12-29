@@ -562,19 +562,34 @@ def test_an_interrupt_ends_a_run_that_is_reading_the_catalog() -> None:
     asyncio.run(asyncio.wait_for(scenario(), 30))
 
 
+def _deadline_passes_in_a_stalled_read(upstream: Gateway) -> None:
+    """The run's deadline passes once a catalog read stalls, so no machine is slow enough to
+    pass it while the run is still being set up."""
+
+    def pass_now() -> None:
+        timers = deadlines._TIMERS.get()
+        assert timers, "the catalog is read outside the run's deadline"
+        for timer, deadline in timers:
+            deadline._expired_observed = True
+            timer.reschedule(asyncio.get_running_loop().time())
+
+    upstream.on_stall = pass_now
+
+
 def test_a_stalled_catalog_ends_at_the_runs_deadline() -> None:
     async def scenario() -> None:
         upstream = Gateway()
         upstream.stalled = asyncio.Event()
+        _deadline_passes_in_a_stalled_read(upstream)
         request = RunRequest(
             agent_name="assistant",
             messages=[Message.text("user", "Hi")],
-            execution_deadline=ExecutionDeadline.after(0.5),
+            execution_deadline=ExecutionDeadline.after(ELAPSED_LIMIT),
         )
-        with contextlib.suppress(ExecutionDeadlineExceeded):
-            async for event in _app(upstream).run(request):
-                assert event.type is not EventType.SESSION_COMPLETED
-        assert upstream.posts == 0
+        events = [event async for event in _app(upstream).run(request)]
+        assert events[-1].type is EventType.SESSION_INTERRUPTED
+        assert events[-1].payload.get("limit") == "execution_deadline"
+        assert upstream.reads == 1 and upstream.posts == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 30))
 
@@ -685,20 +700,6 @@ def test_an_external_run_is_checked_at_the_gateways_prices(gateway_run: bool) ->
     asyncio.run(scenario())
 
 
-def _deadline_passes_in_a_stalled_read(upstream: Gateway) -> None:
-    """The run's deadline passes once a catalog read stalls, so no machine is slow enough to
-    pass it while the run is still being set up."""
-
-    def pass_now() -> None:
-        timers = deadlines._TIMERS.get()
-        assert timers, "the catalog is read outside the run's deadline"
-        for timer, deadline in timers:
-            deadline._expired_observed = True
-            timer.reschedule(asyncio.get_running_loop().time())
-
-    upstream.on_stall = pass_now
-
-
 def test_a_stalled_catalog_ends_an_external_run_and_its_task() -> None:
     async def scenario() -> None:
         upstream = Gateway()
@@ -718,6 +719,7 @@ def test_a_stalled_catalog_ends_an_external_run_and_its_task() -> None:
             await run_external_agent(app, request, _Adapter(target), prompt="Hi")
         task = await tasks.load_task("t")
         assert task is not None and task.status is TaskStatus.FAILED
+        assert task.error is not None and task.error["error"] == "ExecutionDeadlineExceeded"
         assert upstream.reads == 1 and upstream.posts == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 30))

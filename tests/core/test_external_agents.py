@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from cayu import CayuApp, RunRequest
+from cayu import CayuApp, RunRequest, deadlines
 from cayu.budgets import BudgetLimit, ModelPrice, PriceBook
 from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded
 from cayu.external_agents.base import (
@@ -21,7 +21,7 @@ from cayu.sessions._invocation_terminal_decision import (
 )
 from cayu.sessions.records import SessionStatus
 from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
-from cayu.tasks import InMemoryTaskStore, TaskQuery, TaskStatus
+from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskQuery, TaskStatus
 from cayu.tools.policy import AllowAllToolPolicy, StaticToolPolicy
 from cayu.vaults.redaction import SecretRedactor
 
@@ -1134,5 +1134,138 @@ def test_external_tool_permission_never_forwards_a_known_capability():
         await run_external_agent(app, request(), Adapter([]), prompt="test", authorize=authorize)
         assert authorized == [("Read", {"path": "/tmp/file"}, "request-2")]
         await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def _expire_active_deadline() -> None:
+    timers = deadlines._TIMERS.get()
+    assert timers, "expected an active execution deadline scope"
+    for timer, deadline in timers:
+        deadline._expired_observed = True
+        timer.reschedule(asyncio.get_running_loop().time())
+
+
+@pytest.mark.parametrize("expiry_point", ["admission", "after_session_create"])
+def test_external_pre_attach_deadline_leaves_caller_task_pending(expiry_point, monkeypatch):
+    async def scenario():
+        app = CayuApp(task_store=InMemoryTaskStore(), enable_logging=False)
+        try:
+            await app.create_task(TaskCreate(task_id="caller-task", type="work", input={}))
+            created_session_ids: list[str] = []
+            with monkeypatch.context() as scoped:
+                if expiry_point == "after_session_create":
+                    original_create = app.session_store.create
+
+                    async def create_then_expire(*args, **kwargs):
+                        created = await original_create(*args, **kwargs)
+                        created_session_ids.append(created.id)
+                        _expire_active_deadline()
+                        await asyncio.sleep(0)
+                        return created
+
+                    scoped.setattr(app.session_store, "create", create_then_expire)
+
+                deadline = ExecutionDeadline.after(0 if expiry_point == "admission" else 3600)
+                adapter = ScriptedAdapter([ExternalAgentEvent("result", {"output": "done"}, "r1")])
+                with pytest.raises(ExecutionDeadlineExceeded):
+                    await run_external_agent(
+                        app,
+                        RunRequest(
+                            agent_name="vendor-agent",
+                            task_id="caller-task",
+                            messages=[],
+                            execution_deadline=deadline,
+                        ),
+                        adapter,
+                        prompt="test",
+                    )
+
+            assert adapter.consumed == 0
+            task = await app.task_store.load_task("caller-task")
+            assert task is not None
+            assert task.status is TaskStatus.PENDING
+            assert task.session_id is None
+            if expiry_point == "admission":
+                assert (await app.session_store.list_sessions()).sessions == []
+            else:
+                assert len(created_session_ids) == 1
+                orphaned = await app.session_store.load(created_session_ids[0])
+                assert orphaned is not None and orphaned.status is SessionStatus.FAILED
+
+            retry_adapter = ScriptedAdapter(
+                [ExternalAgentEvent("result", {"output": "recovered"}, "r2")]
+            )
+            result = await run_external_agent(
+                app,
+                request(task_id="caller-task"),
+                retry_adapter,
+                prompt="test",
+            )
+            assert result.output == "recovered"
+            completed = await app.task_store.load_task("caller-task")
+            assert completed is not None
+            assert completed.status is TaskStatus.COMPLETED
+            assert completed.session_id == result.session_id
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("expiry_point", ["after_task_create", "after_session_create"])
+def test_external_pre_attach_deadline_fails_implicit_task(expiry_point, monkeypatch):
+    async def scenario():
+        app = CayuApp(task_store=InMemoryTaskStore(), enable_logging=False)
+        try:
+            created_session_ids: list[str] = []
+            with monkeypatch.context() as scoped:
+                if expiry_point == "after_task_create":
+                    original_create_task = app.create_task
+
+                    async def create_task_then_expire(*args, **kwargs):
+                        created = await original_create_task(*args, **kwargs)
+                        _expire_active_deadline()
+                        await asyncio.sleep(0)
+                        return created
+
+                    scoped.setattr(app, "create_task", create_task_then_expire)
+                else:
+                    original_create = app.session_store.create
+
+                    async def create_then_expire(*args, **kwargs):
+                        created = await original_create(*args, **kwargs)
+                        created_session_ids.append(created.id)
+                        _expire_active_deadline()
+                        await asyncio.sleep(0)
+                        return created
+
+                    scoped.setattr(app.session_store, "create", create_then_expire)
+
+                adapter = ScriptedAdapter([ExternalAgentEvent("result", {"output": "done"}, "r1")])
+                with pytest.raises(ExecutionDeadlineExceeded):
+                    await run_external_agent(
+                        app,
+                        RunRequest(
+                            agent_name="vendor-agent",
+                            messages=[],
+                            execution_deadline=ExecutionDeadline.after(3600),
+                        ),
+                        adapter,
+                        prompt="test",
+                    )
+
+            assert adapter.consumed == 0
+            if expiry_point == "after_task_create":
+                assert (await app.session_store.list_sessions()).sessions == []
+            else:
+                assert len(created_session_ids) == 1
+                orphaned = await app.session_store.load(created_session_ids[0])
+                assert orphaned is not None and orphaned.status is SessionStatus.FAILED
+            (task,) = await app.task_store.list_tasks(TaskQuery())
+            assert task.status is TaskStatus.FAILED
+            assert task.error is not None and task.error["error"] == "ExecutionDeadlineExceeded"
+        finally:
+            await app.aclose()
 
     asyncio.run(scenario())
