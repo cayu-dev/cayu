@@ -1445,19 +1445,31 @@ class SessionRecovery:
         A sleeping subagent's wake that holds the parent's task claim continues the
         parent under that claim.
         """
-        await before_mutation()
-        wait = terminal.wait
-        from cayu.tasks.session_wakes import _held_task_claim
+        from cayu.deadlines import bind_execution_deadline
 
-        claim = _held_task_claim(wait.parent_effect.session_id)
-        task_worker_id, task_handoff_id = (None, None) if claim is None else claim[1:]
+        await before_mutation()
+        parent = await self.session_store.load(terminal.wait.parent_effect.session_id)
+        if parent is None:
+            raise SessionRunFenced("Foreground continuation parent disappeared.")
+        # Delivery runs in the child's context. Restore the parent's own limit
+        # before any gate, attached continuation or pending round can dispatch.
+        with bind_execution_deadline(parent.execution_deadline):
+            await self._continue_foreground_parent(parent, terminal, before_mutation)
+
+    async def _continue_foreground_parent(
+        self,
+        parent: Session,
+        terminal: ForegroundChildTerminal,
+        before_mutation: Callable[[], Awaitable[None]],
+    ) -> None:
         from cayu.runtime._foreground_child_continuation import (
             load_attached_foreground_continuation,
         )
+        from cayu.tasks.session_wakes import _held_task_claim
 
-        parent = await self.session_store.load(wait.parent_effect.session_id)
-        if parent is None:
-            raise SessionRunFenced("Foreground continuation parent disappeared.")
+        wait = terminal.wait
+        claim = _held_task_claim(parent.id)
+        task_worker_id, task_handoff_id = (None, None) if claim is None else claim[1:]
         await self._require_free_workspace(parent)
         if await self._recovery_coordinator.resume_foreground_gate(
             parent, terminal, before_mutation=before_mutation

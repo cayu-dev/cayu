@@ -34,6 +34,7 @@ from cayu.approvals.tools import (
 from cayu.budgets.base import (
     BudgetLimit,
 )
+from cayu.deadlines import current_execution_deadline
 from cayu.environments._workspace_claiming import WorkspaceInUse
 from cayu.events import (
     Event,
@@ -880,6 +881,9 @@ class ToolInvocation:
                 execution_profile,
             )
             started = _event_with_targeted_tool_invocation_authority(started, tool_call)
+            # A durable start is evidence of a possible effect. Refuse expired
+            # work here as well as at dispatch, before creating that evidence.
+            current_execution_deadline().require_admission("tool")
             started_event = await self._event_writer.emit(
                 prepare_runtime_event(
                     _event_with_tool_round_authority(

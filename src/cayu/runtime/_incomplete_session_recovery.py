@@ -2644,6 +2644,10 @@ class IncompleteSessionRecovery:
                         "Post-action continuation was already claimed or changed."
                     )
                 updated = copy_json_value(current, "post_action.claimed_checkpoint")
+                if post_action_round is None:
+                    # Settlement under a different runtime owns no next model step.
+                    updated.pop(FOREGROUND_CHILD_POST_ACTION_CONTINUATION_KEY)
+                    return updated
                 # Keep the marker across claim acknowledgement loss or process
                 # death before the next model dispatch. The closed round is not
                 # pending work and must never be republished or replayed.
@@ -3418,6 +3422,9 @@ class IncompleteSessionRecovery:
                         if active_invocation_profile is None:
                             raise
                         execution_profile_snapshot = active_invocation_profile
+                        # The claim still validates the closed action. Only a validated
+                        # continuation can start the next model step.
+                        post_action_round = None
                         if finalizes_recorded_stop and on_unvalidated_recorded_stop is not None:
                             on_unvalidated_recorded_stop()
                 except RuntimeError:
