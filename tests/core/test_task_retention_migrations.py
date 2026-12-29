@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+from contextlib import closing
 from uuid import uuid4
 
 import pytest
@@ -26,7 +27,7 @@ def test_task_retention_epoch_requires_migration(backend, tmp_path, request):
         original = await creator.create_task(TaskCreate(type="original"))
         await creator.close()
         if backend == "sqlite":
-            with sqlite3.connect(path) as connection:
+            with closing(sqlite3.connect(path)) as connection, connection:
                 connection.execute("DROP TABLE cayu_task_session_retention_epochs")
                 connection.execute("DELETE FROM cayu_schema_migrations WHERE revision >= 123")
                 connection.execute("PRAGMA user_version = 122")

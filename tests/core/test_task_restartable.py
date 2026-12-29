@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+from contextlib import closing
 from datetime import timedelta
 
 import pytest
@@ -308,7 +309,7 @@ def test_sqlite_migration_adds_disabled_restart_policy_to_existing_jobs(tmp_path
         original = SQLiteTaskStore(path)
         created = await original.create_task(TaskCreate(type="existing"))
         await original.close()
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             if revision < 121:
                 connection.execute("ALTER TABLE cayu_tasks DROP COLUMN restartable")
                 connection.execute("ALTER TABLE cayu_tasks DROP COLUMN restart_count")
@@ -364,7 +365,7 @@ def test_restart_migration_preserves_legacy_schedule_and_graph_replays(tmp_path,
         legacy_receipt = receipt.model_copy(
             update={"request_sha256": graph_digest, "submitted_request_sha256": graph_digest}
         )
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute(
                 "UPDATE cayu_tasks SET schedule_json = "
                 "json_set(schedule_json, '$.creation_sha256', ?) WHERE id = ?",
