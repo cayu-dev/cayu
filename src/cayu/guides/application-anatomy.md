@@ -392,6 +392,128 @@ they are registered. Do not keep a settings table or a config file the
 application reloads; the declaration and Cloud's value are the record. See
 `cayu guide docs/managed-settings`.
 
+### Hide a tool with a setting
+
+When a setting turns an agent's tool off for a session, pass
+`RunRequest(tool_capability_ceiling=ToolCapabilityCeiling(...))` instead of
+registering a second agent or denying calls after the model asks for them:
+
+```python
+from cayu import (
+    AgentSpec,
+    CayuApp,
+    Message,
+    RunRequest,
+    Tool,
+    ToolEffect,
+    ToolResult,
+    ToolSpec,
+)
+from cayu.managed_settings import ManagedSetting
+from cayu.runtime import ExecutionProfileBehaviorIdentity, RequireFinalTool
+from cayu.tools import ToolCapabilityCeiling
+
+
+class RecordReview(Tool):
+    spec = ToolSpec(
+        name="record_review",
+        description="Record the final review decision.",
+        input_schema={
+            "type": "object",
+            "properties": {"decision": {"type": "string"}},
+            "required": ["decision"],
+        },
+        effect=ToolEffect.IDEMPOTENT,
+        execution_profile_identity=ExecutionProfileBehaviorIdentity(
+            name="record_review",
+            behavior_version="1",
+            implementation_version="1",
+        ),
+    )
+
+    async def run(self, ctx, args):
+        return ToolResult(content=f"Recorded decision: {args['decision']}")
+
+
+class SendQuestion(Tool):
+    spec = ToolSpec(
+        name="send_question",
+        description="Ask the requester one clarifying question before recording a review.",
+        input_schema={
+            "type": "object",
+            "properties": {"question": {"type": "string"}},
+            "required": ["question"],
+        },
+        effect=ToolEffect.IDEMPOTENT,
+        execution_profile_identity=ExecutionProfileBehaviorIdentity(
+            name="send_question",
+            behavior_version="1",
+            implementation_version="1",
+        ),
+    )
+
+    async def run(self, ctx, args):
+        return ToolResult(content=f"Sent question: {args['question']}")
+
+
+def register_reviewer(app: CayuApp) -> None:
+    app.declare_settings(
+        [
+            ManagedSetting(
+                key="questions",
+                type="bool",
+                label="Allow clarifying questions",
+                default=True,
+                applies="next_session",
+                env="REVIEW_QUESTIONS",
+            ),
+        ]
+    )
+    app.register_agent(
+        AgentSpec(
+            name="reviewer",
+            model="your-model",
+            system_prompt="Review the submission and record your decision with record_review.",
+        ),
+        tools=[RecordReview(), SendQuestion()],
+    )
+
+
+def review_request(app: CayuApp, submission: str) -> RunRequest:
+    allow_questions = app.managed_setting_value("app.questions")
+    ceiling = None if allow_questions else ToolCapabilityCeiling(tool_names=("record_review",))
+    final_tools = ("record_review", "send_question") if allow_questions else ("record_review",)
+    return RunRequest(
+        agent_name="reviewer",
+        messages=[Message.text("user", submission)],
+        tool_capability_ceiling=ceiling,
+        loop_policies=(RequireFinalTool(final_tools),),
+    )
+```
+
+Read the setting when the session starts and pass
+`ToolCapabilityCeiling(tool_names=...)` with the permitted tool names, or `None`
+when nothing is hidden. The ceiling lists what is allowed, not what is excluded,
+so a tool registered later stays hidden until it is added to that list. Cayu
+stores the ceiling with the session; a later `ResumeRequest` can narrow it, but
+never widen it.
+
+Keep instructions about an optional tool in that tool's own `description` or in
+the run's first message, rather than in `AgentSpec.system_prompt`, so one
+registered agent serves both modes without describing a tool the model cannot
+see. Register a second agent instead when the two modes really are different
+agents with different roles, models or prompts.
+
+When `RequireFinalTool` (from `cayu.runtime`) lists several tools, pass the run
+one that omits any hidden tool: its reminder names every tool on the list, so
+leaving a hidden tool in it would ask the model to call a tool it was never
+offered.
+
+Hiding a tool and asking a person before a call are different controls. Use a
+capability ceiling when the session must not offer the tool at all; use an
+approval policy when the model should still propose calls for a person to
+approve or deny (`cayu guide long-running#approval-before-a-side-effect`).
+
 ## Usage and cost
 
 Read token usage and cost from Cayu instead of computing them in the

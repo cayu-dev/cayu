@@ -817,6 +817,7 @@ def test_durable_work_section_routes_to_parts_that_exist(capsys) -> None:
     assert "lost-worker" in references
     assert "lost-worker#queue-a-task-with-your-own-rows" in references
     assert "tool-effects#act-once-recovery" in references
+    assert "anatomy#hide-a-tool-with-a-setting" in references
     for reference in references:
         assert main(["guide", reference]) == 0, reference
         capsys.readouterr()
@@ -3761,3 +3762,117 @@ def test_long_running_weekly_report_and_slack_post_once_guides(capsys) -> None:
             await app.aclose()
 
     asyncio.run(case_scheduled_and_run_now_same_week())
+
+
+def test_anatomy_hide_tool_with_setting_example_runs(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu import CayuApp, run_to_completion
+    from cayu.evals import ScriptedModelProvider, model_facing_text
+    from cayu.providers import ModelStreamEvent
+    from cayu.sessions import SessionStatus
+    from cayu.tools import ToolCapabilityCeiling
+
+    assert main(["guide", "anatomy#hide-a-tool-with-a-setting"]) == 0
+    section = capsys.readouterr().out
+    assert section.startswith("### Hide a tool with a setting")
+    assert "cayu guide long-running#approval-before-a-side-effect" in section
+
+    snippets = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
+    assert len(snippets) == 1
+    namespace: dict[str, Any] = {}
+    exec(compile(snippets[0], "anatomy#hide-a-tool-with-a-setting", "exec"), namespace)
+
+    send_question_spec = namespace["SendQuestion"].spec
+    send_question_schema = json.dumps(send_question_spec.input_schema, sort_keys=True)
+
+    async def exercise() -> None:
+        provider = ScriptedModelProvider(
+            [
+                # Setting on: model calls send_question, then finishes.
+                [
+                    ModelStreamEvent.tool_call(
+                        name="send_question",
+                        arguments={"question": "Which purchase order is this for?"},
+                    ),
+                    ModelStreamEvent.completed(),
+                ],
+                [ModelStreamEvent.text_delta("Question sent."), ModelStreamEvent.completed()],
+                # Setting off: model first stops early (triggering RequireFinalTool),
+                # then calls record_review, then finishes.
+                [ModelStreamEvent.text_delta("Still reviewing."), ModelStreamEvent.completed()],
+                [
+                    ModelStreamEvent.tool_call(
+                        name="record_review",
+                        arguments={"decision": "approved"},
+                    ),
+                    ModelStreamEvent.completed(),
+                ],
+                [ModelStreamEvent.text_delta("Review recorded."), ModelStreamEvent.completed()],
+            ]
+        )
+        app = CayuApp()
+        app.register_provider(provider, default=True)
+        namespace["register_reviewer"](app)
+        try:
+            monkeypatch.setenv("REVIEW_QUESTIONS", "true")
+            request_on = namespace["review_request"](app, "Check submission 1.")
+            assert request_on.tool_capability_ceiling is None
+            outcome_on = await run_to_completion(app, request_on)
+            assert outcome_on.status is SessionStatus.COMPLETED
+
+            on_requests = list(provider.requests)
+            assert len(on_requests) == 2
+            assert [tool["name"] for tool in on_requests[0].tools] == [
+                "record_review",
+                "send_question",
+            ]
+            assert send_question_schema in json.dumps(on_requests[0].tools, sort_keys=True)
+
+            monkeypatch.setenv("REVIEW_QUESTIONS", "false")
+            request_off = namespace["review_request"](app, "Check submission 2.")
+            assert request_off.tool_capability_ceiling == ToolCapabilityCeiling(
+                tool_names=("record_review",)
+            )
+            outcome_off = await run_to_completion(app, request_off)
+            assert outcome_off.status is SessionStatus.COMPLETED
+
+            off_requests = provider.requests[len(on_requests) :]
+            assert len(off_requests) == 3
+            saw_reminder = False
+            for recorded in off_requests:
+                assert [tool["name"] for tool in recorded.tools] == ["record_review"]
+                serialized_tools = json.dumps(recorded.tools, sort_keys=True)
+                assert "send_question" not in serialized_tools
+                assert send_question_spec.description not in serialized_tools
+                assert send_question_schema not in serialized_tools
+
+                system_messages = [m for m in recorded.messages if m.role == "system"]
+                assert system_messages
+                serialized_system = json.dumps(
+                    [m.model_dump(mode="json") for m in system_messages],
+                    sort_keys=True,
+                )
+                assert "send_question" not in serialized_system
+                assert send_question_spec.description not in serialized_system
+                assert send_question_schema not in serialized_system
+
+                serialized_messages = json.dumps(
+                    [m.model_dump(mode="json") for m in recorded.messages],
+                    sort_keys=True,
+                )
+                assert "send_question" not in serialized_messages
+                assert send_question_spec.description not in serialized_messages
+                assert send_question_schema not in serialized_messages
+
+                facing = model_facing_text(recorded)
+                assert "send_question" not in facing
+                assert send_question_spec.description not in facing
+                if "End it by calling one of: record_review." in facing:
+                    saw_reminder = True
+            assert saw_reminder
+        finally:
+            await app.aclose()
+
+    asyncio.run(exercise())

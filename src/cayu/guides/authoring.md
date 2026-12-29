@@ -995,7 +995,7 @@ hand-built resume checks, outbox, attempt counters or flags. Use the part:
   or `allow_unpriced=True` (`cayu guide references#cost-control`).
 - Tools a mode must never offer: `RunRequest(tool_capability_ceiling=ToolCapabilityCeiling(...))`,
   not a policy that denies them after the model calls them
-  (`cayu guide docs/runtime-contracts#tool-exposure-selection-contracts`).
+  (`cayu guide anatomy#hide-a-tool-with-a-setting`).
 - Helper agents: child sessions with `parent_session_id`, explicit
   `causal_budget_id` and job `labels` under `run_once` (or `ctx.agents.run`
   from a tool), not random ids, a session-id table or an answer cache
