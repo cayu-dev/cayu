@@ -7086,12 +7086,14 @@ async def _heartbeat_until(
     busy_retry = False
     store_failures = 0
     last_store_failure: Exception | None = None
+    expired_error: TaskClaimLost | None = None
 
     def current_deadline() -> float:
         assert claim_deadline_monotonic is not None
         return claim_deadline_monotonic
 
     def expired_lease() -> BaseException:
+        nonlocal expired_error
         logger.warning(
             "Task %s lease was not renewed before its deadline; its worker stops renewing it.",
             logged_task_id,
@@ -7099,6 +7101,7 @@ async def _heartbeat_until(
         error = TaskClaimLost("Task heartbeat acknowledgement expired before lease renewal.")
         if last_store_failure is not None:
             error.__cause__ = last_store_failure
+        expired_error = error
         return error
 
     async def heartbeat() -> Task | None:
@@ -7117,6 +7120,7 @@ async def _heartbeat_until(
             claim_deadline_monotonic=current_deadline(),
             busy_retry=busy_retry,
             context=attempt,
+            deadline_failure=expired_lease,
         )
         attempt = None
         busy_retry = False
@@ -7254,6 +7258,9 @@ async def _heartbeat_until(
         heartbeat_error: Exception,
     ) -> _TaskHeartbeatOutcome | None:
         nonlocal store_failures, last_store_failure, busy_retry, attempt
+        if heartbeat_error is expired_error:
+            attempt = None
+            raise heartbeat_error
         phase = "renewal" if attempt is not None else "inspection"
         proof = attempt.get(budget) if attempt is not None and budget is not None else None
         attempt = None
@@ -7324,6 +7331,7 @@ async def _renew_task_lease_before_deadline(
     claim_deadline_monotonic: float,
     busy_retry: bool = False,
     context: Context | None = None,
+    deadline_failure: Callable[[], BaseException] | None = None,
 ) -> tuple[Task | None, float]:
     """Renew the claim by its generation; the lock serializes only local deadline bookkeeping.
 
@@ -7335,11 +7343,12 @@ async def _renew_task_lease_before_deadline(
     async with lease_authority.lock:
         renewal_started = monotonic()
         if renewal_started >= claim_deadline_monotonic:
+            if deadline_failure is not None:
+                raise deadline_failure()
             raise TaskClaimLost(
                 "Task lease deadline passed before the SQLite renewal retry."
                 if busy_retry
-                else "Task heartbeat acknowledgement did not arrive before the last positively "
-                "known lease deadline."
+                else "Task heartbeat acknowledgement expired before lease renewal."
             )
         if context is not None or busy_retry:
             from cayu.storage.tasks_sqlite import _HeartbeatAttempt

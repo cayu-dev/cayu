@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import threading
 from contextlib import closing
@@ -1934,5 +1935,92 @@ def test_elapsed_retry_drain_awaits_in_flight_renewal_before_deadline_settlement
                     worker_task.cancel()
                     await asyncio.gather(worker_task, return_exceptions=True)
                 await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_heartbeat_until_pre_renewal_deadline_expiry_preserves_store_failure_cause_and_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario() -> None:
+        store = InMemoryTaskStore()
+        created = await store.create_task(TaskCreate(type="job"))
+        claim = await store.claim_task("owner", lease_seconds=30)
+        assert claim is not None and claim.lease_expires_at is not None
+
+        prior_deadline = 20.0
+        now = 10.0
+        authority = worker._TaskLeaseAuthority(
+            claim.lease_expires_at,
+            claim_generation=claim.claim_generation,
+            task_id=claim.id,
+            worker_id="owner",
+            deadline_monotonic=prior_deadline,
+        )
+        heartbeat_calls = 0
+        load_calls = 0
+        original_load_task = store.load_task
+        releaser: asyncio.Task[None] | None = None
+
+        async def failing_heartbeat(*args: Any, **kwargs: Any) -> Task:
+            nonlocal heartbeat_calls
+            heartbeat_calls += 1
+            raise ConnectionError("store connection lost")
+
+        async def counting_load_task(task_id: str) -> Task | None:
+            nonlocal load_calls
+            load_calls += 1
+            return await original_load_task(task_id)
+
+        async def fast_wait(seconds: float, stop: asyncio.Event) -> bool:
+            nonlocal now, releaser
+            if stop.is_set():
+                return True
+            if heartbeat_calls == 1 and releaser is None:
+                # Wake just before the deadline, while a lock holder delays
+                # renewal_started past claim_deadline_monotonic.
+                now = prior_deadline - 0.001
+                await authority.lock.acquire()
+
+                async def release_after_deadline() -> None:
+                    nonlocal now
+                    await asyncio.sleep(0)
+                    now = prior_deadline
+                    authority.lock.release()
+
+                releaser = asyncio.create_task(release_after_deadline())
+                return False
+            now += seconds
+            return False
+
+        monkeypatch.setattr(store, "heartbeat", failing_heartbeat)
+        monkeypatch.setattr(store, "load_task", counting_load_task)
+        monkeypatch.setattr(worker, "monotonic", lambda: now)
+        monkeypatch.setattr(worker, "_wait_or_stop", fast_wait)
+
+        caplog.set_level(logging.WARNING, logger="cayu.tasks.worker")
+        try:
+            with pytest.raises(TaskClaimLost, match="expired before lease renewal") as lost:
+                await worker._heartbeat_until(
+                    store,
+                    created.id,
+                    "owner",
+                    30,
+                    asyncio.Event(),
+                    lease_authority=authority,
+                    claim_deadline_monotonic=prior_deadline,
+                )
+        finally:
+            if releaser is not None:
+                await releaser
+        assert isinstance(lost.value.__cause__, ConnectionError)
+        assert heartbeat_calls == 1
+        assert load_calls == 0
+        lost_lines = [
+            record.getMessage()
+            for record in caplog.records
+            if "was not renewed before its deadline" in record.getMessage()
+        ]
+        assert len(lost_lines) == 1
 
     asyncio.run(asyncio.wait_for(scenario(), 15))
