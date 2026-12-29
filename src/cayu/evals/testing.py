@@ -42,6 +42,10 @@ from cayu.providers.operations import (
     ProviderOperationState,
     ProviderOperationStatus,
 )
+from cayu.runtime.execution_identity import (
+    ExecutionProfileBehaviorIdentity,
+    copy_execution_profile_behavior_identity,
+)
 from cayu.tools.base import ToolResult
 
 
@@ -270,6 +274,11 @@ class ScriptedModelProvider(ModelProvider):
     billing evidence records ``pricing_basis="scripted_test_estimate"``. Each scripted
     completion must then report usage: a model step without it can't be priced, so
     the budget stops the run, saying the step has missing completion usage.
+
+    A positional scripted provider has a built-in structural execution-profile
+    identity. ``ScriptedModelProvider(response_factory=...)`` wraps an arbitrary
+    callback, so pass ``execution_profile_identity`` when sessions resume or are
+    checked across separate ``CayuApp`` instances or processes.
     """
 
     name = "scripted"
@@ -320,6 +329,7 @@ class ScriptedModelProvider(ModelProvider):
         supports_native_structured_output: bool = False,
         billing_provider_name: str | None = None,
         usage_dialect: UsageDialect | None = None,
+        execution_profile_identity: ExecutionProfileBehaviorIdentity | None = None,
     ) -> None:
         if events is not None and response_factory is not None:
             raise ValueError("ScriptedModelProvider accepts events or response_factory, not both.")
@@ -329,6 +339,8 @@ class ScriptedModelProvider(ModelProvider):
             raise TypeError("response_factory must be callable.")
         if type(supports_native_structured_output) is not bool:
             raise TypeError("supports_native_structured_output must be a bool.")
+        copied_identity = copy_execution_profile_behavior_identity(execution_profile_identity)
+        self._execution_profile_identity = copied_identity
         # An omitted option keeps what a subclass declares.
         if usage_dialect is not None:
             self.usage_dialect = copy_usage_dialect(usage_dialect)
@@ -350,12 +362,36 @@ class ScriptedModelProvider(ModelProvider):
         self._response_factory = response_factory
         self._positional_eval_owner = _eval_trial_owner.get()
         self._active_eval_invocation: _ScriptedEvalInvocation | None = None
+        self.requests: list[ModelRequest] = []
+        self._operation_adapter = _ScriptedProviderOperationAdapter(self) if background else None
+        if copied_identity is not None:
+            descriptor = getattr(type(self), "execution_profile_identity", None)
+            if not hasattr(descriptor, "__get__"):
+                self.__dict__["execution_profile_identity"] = copied_identity
+            elif descriptor is not ScriptedModelProvider.execution_profile_identity:
+                try:
+                    effective_identity = self.execution_profile_identity
+                except Exception as exc:
+                    raise ValueError(
+                        "Cannot pass execution_profile_identity when a subclass overrides "
+                        "the execution_profile_identity property."
+                    ) from exc
+                if (
+                    type(effective_identity) is not ExecutionProfileBehaviorIdentity
+                    or effective_identity != copied_identity
+                ):
+                    raise ValueError(
+                        "Cannot pass execution_profile_identity when a subclass overrides "
+                        "the execution_profile_identity property with a different value."
+                    )
         if self._response_factory is None:
             # A factory-created provider is owned immediately, including while
             # the factory is suspended before handing its app to the runner.
             _claim_positional_provider(self)
-        self.requests: list[ModelRequest] = []
-        self._operation_adapter = _ScriptedProviderOperationAdapter(self) if background else None
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity | None:
+        return copy_execution_profile_behavior_identity(self._execution_profile_identity)
 
     @property
     def provider_operation_mode(self) -> ProviderOperationMode:

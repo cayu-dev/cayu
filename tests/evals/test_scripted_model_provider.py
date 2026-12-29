@@ -1295,3 +1295,217 @@ def test_concurrent_factory_keeps_tool_rounds_and_errors_case_owned(
                 assert trial.final_output == f"finished-{case.case_id}"
 
     asyncio.run(exercise())
+
+
+def test_response_factory_with_execution_profile_identity_resumes_in_second_app(tmp_path) -> None:
+    from cayu.messages import TextPart
+    from cayu.runtime import ExecutionProfileBehaviorIdentity, ExecutionProfileMismatchError
+    from cayu.sessions.requests import ResumeRequest
+    from cayu.storage import SQLiteSessionStore
+
+    db_path = tmp_path / "resume.db"
+    identity_v1 = ExecutionProfileBehaviorIdentity(
+        name="scripted-factory-test", behavior_version="1", implementation_version="1"
+    )
+    identity_v2 = ExecutionProfileBehaviorIdentity(
+        name="scripted-factory-test", behavior_version="2", implementation_version="1"
+    )
+
+    def make_app(
+        identity: ExecutionProfileBehaviorIdentity | None,
+    ) -> tuple[CayuApp, SQLiteSessionStore]:
+        def respond(req: ModelRequest) -> tuple[ModelStreamEvent, ...]:
+            part = req.messages[-1].content[0]
+            assert isinstance(part, TextPart)
+            return completed(f"reply:{part.text}")
+
+        store = SQLiteSessionStore(str(db_path))
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(
+            ScriptedModelProvider(
+                response_factory=respond,
+                execution_profile_identity=identity,
+            ),
+            default=True,
+        )
+        app.register_agent(AgentSpec(name="assistant", model="test"))
+        return app, store
+
+    async def exercise() -> None:
+        first, first_store = make_app(identity_v1)
+        try:
+            first_events = [
+                event
+                async for event in first.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id="declared-session",
+                        messages=[Message.text("user", "one")],
+                    )
+                )
+            ]
+            assert any(event.type is EventType.SESSION_COMPLETED for event in first_events)
+        finally:
+            await first.aclose()
+            await first_store.close()
+
+        second, second_store = make_app(identity_v1)
+        try:
+            second_events = [
+                event
+                async for event in second.resume(
+                    ResumeRequest(
+                        session_id="declared-session",
+                        messages=[Message.text("user", "two")],
+                    )
+                )
+            ]
+            assert any(event.type is EventType.SESSION_COMPLETED for event in second_events)
+            text = "".join(
+                event.payload["delta"]
+                for event in second_events
+                if event.type is EventType.MODEL_TEXT_DELTA
+            )
+            assert text == "reply:two"
+        finally:
+            await second.aclose()
+            await second_store.close()
+
+        changed, changed_store = make_app(identity_v2)
+        try:
+            with pytest.raises(ExecutionProfileMismatchError, match="provider_adapter"):
+                async for _ in changed.resume(
+                    ResumeRequest(
+                        session_id="declared-session",
+                        messages=[Message.text("user", "three")],
+                    )
+                ):
+                    pass
+        finally:
+            await changed.aclose()
+            await changed_store.close()
+
+        # Without execution_profile_identity, response_factory remains process-local.
+        opaque_first, opaque_first_store = make_app(None)
+        try:
+            events = [
+                event
+                async for event in opaque_first.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id="opaque-session",
+                        messages=[Message.text("user", "one")],
+                    )
+                )
+            ]
+            assert any(event.type is EventType.SESSION_COMPLETED for event in events)
+        finally:
+            await opaque_first.aclose()
+            await opaque_first_store.close()
+
+        opaque_second, opaque_second_store = make_app(None)
+        try:
+            with pytest.raises(ExecutionProfileMismatchError, match="provider_adapter"):
+                async for _ in opaque_second.resume(
+                    ResumeRequest(
+                        session_id="opaque-session",
+                        messages=[Message.text("user", "two")],
+                    )
+                ):
+                    pass
+        finally:
+            await opaque_second.aclose()
+            await opaque_second_store.close()
+
+    asyncio.run(exercise())
+
+
+def test_execution_profile_identity_preserves_defaults_and_subclass_declarations() -> None:
+    from cayu.runtime import ExecutionProfileBehaviorIdentity
+
+    declared = ExecutionProfileBehaviorIdentity(
+        name="declared-scripted", behavior_version="1", implementation_version="1"
+    )
+    override = ExecutionProfileBehaviorIdentity(
+        name="override-scripted", behavior_version="2", implementation_version="1"
+    )
+
+    class ClassDeclaredScript(ScriptedModelProvider):
+        execution_profile_identity = declared
+
+    class PropertyDeclaredScript(ScriptedModelProvider):
+        @property
+        def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+            return declared
+
+    class DelegatingPropertyScript(ScriptedModelProvider):
+        @property
+        def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+            return super().execution_profile_identity or declared
+
+    class PlainSubScript(ScriptedModelProvider):
+        pass
+
+    plain = ScriptedModelProvider(completed("x"))
+    assert plain.execution_profile_identity is None
+    assert _execution_profile_material(plain) == {
+        "background": False,
+        "supports_native_structured_output": False,
+    }
+
+    explicit = ScriptedModelProvider(
+        response_factory=lambda req: completed("x"),
+        execution_profile_identity=declared,
+    )
+    assert explicit.execution_profile_identity == declared
+
+    assert ClassDeclaredScript(completed("x")).execution_profile_identity == declared
+    assert (
+        ClassDeclaredScript(
+            completed("x"), execution_profile_identity=override
+        ).execution_profile_identity
+        == override
+    )
+    assert ClassDeclaredScript.execution_profile_identity == declared
+    assert PropertyDeclaredScript(completed("x")).execution_profile_identity == declared
+    assert (
+        PropertyDeclaredScript(
+            completed("x"), execution_profile_identity=declared
+        ).execution_profile_identity
+        == declared
+    )
+    with pytest.raises(ValueError, match="execution_profile_identity"):
+        PropertyDeclaredScript(completed("x"), execution_profile_identity=override)
+    assert DelegatingPropertyScript(completed("x")).execution_profile_identity == declared
+    assert (
+        DelegatingPropertyScript(
+            completed("x"), execution_profile_identity=override
+        ).execution_profile_identity
+        == override
+    )
+    assert PlainSubScript(completed("x")).execution_profile_identity is None
+    assert (
+        PlainSubScript(
+            completed("x"), execution_profile_identity=declared
+        ).execution_profile_identity
+        == declared
+    )
+
+
+def test_execution_profile_identity_validates_argument() -> None:
+    from cayu.runtime import ExecutionProfileBehaviorIdentity
+
+    with pytest.raises(TypeError, match="execution_profile_identity"):
+        ScriptedModelProvider(
+            response_factory=lambda req: completed("x"),
+            execution_profile_identity="scripted:1:1",  # type: ignore[arg-type]
+        )
+
+    blank = ExecutionProfileBehaviorIdentity.model_construct(
+        name="   ", behavior_version="1", implementation_version="1"
+    )
+    with pytest.raises(ValueError):
+        ScriptedModelProvider(
+            response_factory=lambda req: completed("x"),
+            execution_profile_identity=blank,
+        )

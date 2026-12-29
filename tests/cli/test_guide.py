@@ -1497,6 +1497,23 @@ def test_restart_tests_guide_example_runs_across_a_restart(capsys, tmp_path: Pat
     assert "cayu guide restart-tests" in capsys.readouterr().out
 
 
+def test_restart_tests_guide_response_factory_example_runs_across_apps(
+    capsys, tmp_path: Path
+) -> None:
+    assert main(["guide", "restart-tests"]) == 0
+    guide = capsys.readouterr().out
+    blocks = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+    factory_blocks = [
+        block
+        for block in blocks
+        if "response_factory=" in block and "execution_profile_identity=" in block
+    ]
+    assert len(factory_blocks) == 1
+    namespace: dict[str, Any] = {}
+    exec(compile(factory_blocks[0], "restart-tests:response_factory", "exec"), namespace)
+    namespace["test_response_factory_session_resumes_across_apps"](tmp_path)
+
+
 def test_untrusted_code_guide_sandbox_test_runs(capsys, tmp_path: Path) -> None:
     assert main(["guide", "untrusted-code"]) == 0
     guide = capsys.readouterr().out.split("## Test code that uses a sandbox", 1)[1]

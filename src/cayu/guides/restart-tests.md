@@ -164,6 +164,94 @@ tool or policy without `execution_profile_identity` gets a process-local
 identity, which also fails after a restart. Declare stable identities from the
 first run; see `cayu guide durable-service-tools`.
 
+`ScriptedModelProvider` built from positional event batches (as `RestartHarness`
+does) keeps a stable structural identity across restarts.
+`ScriptedModelProvider(response_factory=...)` wraps a Python callback, so it
+gets a process-local identity unless you pass `execution_profile_identity`. When
+a test builds separate `CayuApp` instances on the same durable store with a
+`response_factory`, pass the same `execution_profile_identity` in each one:
+
+```python
+import asyncio
+
+from cayu import AgentSpec, CayuApp, Message, ResumeRequest, RunRequest
+from cayu.events import EventType
+from cayu.providers import ModelStreamEvent
+from cayu.runtime import ExecutionProfileBehaviorIdentity
+from cayu.storage import SQLiteSessionStore
+from cayu.testing import ScriptedModelProvider
+
+PROVIDER_IDENTITY = ExecutionProfileBehaviorIdentity(
+    name="scripted-echo", behavior_version="1", implementation_version="1"
+)
+
+
+def scripted_echo_provider() -> ScriptedModelProvider:
+    def respond(request):
+        last = request.messages[-1].content[0].text
+        return [ModelStreamEvent.text_delta(f"Echo: {last}"), ModelStreamEvent.completed()]
+
+    return ScriptedModelProvider(
+        response_factory=respond,
+        execution_profile_identity=PROVIDER_IDENTITY,
+    )
+
+
+def build_echo_app(session_store: SQLiteSessionStore) -> CayuApp:
+    app = CayuApp(session_store=session_store, enable_logging=False)
+    app.register_provider(scripted_echo_provider(), default=True)
+    app.register_agent(AgentSpec(name="echo", model="scripted-model"))
+    return app
+
+
+def test_response_factory_session_resumes_across_apps(tmp_path):
+    db_path = tmp_path / "echo.db"
+
+    async def scenario():
+        first_store = SQLiteSessionStore(str(db_path))
+        first = build_echo_app(first_store)
+        try:
+            first_events = [
+                event
+                async for event in first.run(
+                    RunRequest(
+                        agent_name="echo",
+                        session_id="echo-1",
+                        messages=[Message.text("user", "first")],
+                    )
+                )
+            ]
+            assert any(event.type is EventType.SESSION_COMPLETED for event in first_events)
+        finally:
+            await first.aclose()
+            await first_store.close()
+
+        second_store = SQLiteSessionStore(str(db_path))
+        second = build_echo_app(second_store)
+        try:
+            second_events = [
+                event
+                async for event in second.resume(
+                    ResumeRequest(
+                        session_id="echo-1",
+                        messages=[Message.text("user", "second")],
+                    )
+                )
+            ]
+            assert any(event.type is EventType.SESSION_COMPLETED for event in second_events)
+            text = "".join(
+                event.payload["delta"]
+                for event in second_events
+                if event.type is EventType.MODEL_TEXT_DELTA
+            )
+            assert text == "Echo: second"
+        finally:
+            await second.aclose()
+            await second_store.close()
+
+    asyncio.run(scenario())
+```
+
 ## Not covered yet
 
 The harness restarts cleanly between steps. It does not inject a crash in the
