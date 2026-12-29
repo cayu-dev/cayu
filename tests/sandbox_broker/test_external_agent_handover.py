@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.external_agent_sdk import require_or_skip_vendor_sdk
 
 from cayu import CayuApp, RunRequest
 from cayu.deadlines import ExecutionDeadline
@@ -27,7 +28,7 @@ _FIXTURE = Path(__file__).parents[1] / "fixtures/external_cli_events.py"
 def _run(tmp_path: Path, vendor: str, *, failure: str):
     """Run the scripted CLI in a sandbox; return (raised error, task, events)."""
 
-    pytest.importorskip("claude_agent_sdk" if vendor == "claude" else "openai_codex.client")
+    require_or_skip_vendor_sdk(vendor)
     started = tmp_path / "started"
     cli = tmp_path / vendor
     # Claude's SDK asks for the version first; only the run itself counts as started.

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.external_agent_sdk import require_or_skip_codex_sdk
 
 from cayu import CayuApp, RunRequest
 from cayu.approvals import PendingToolApprovalEventView
@@ -52,7 +53,7 @@ from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
 @pytest.fixture(autouse=True)
 def _require_vendor_sdk(request: pytest.FixtureRequest) -> None:
     if request.node.name.startswith("test_codex_"):
-        pytest.importorskip("openai_codex.client")
+        require_or_skip_codex_sdk()
     else:
         pytest.importorskip("claude_agent_sdk")
 

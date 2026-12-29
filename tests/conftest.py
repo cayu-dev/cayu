@@ -21,6 +21,7 @@ from scripts.ci_shard_plan import (
 from cayu.cli import _release_check as release_check
 from cayu.releases import RELEASE_ID_ENV, RELEASE_SNAPSHOT_ROOT_ENV
 from tests.exit_cleanup_isolation import isolated_interpreter_exit_cleanup
+from tests.external_agent_sdk import REQUIRE_CODEX_SDK_ENV, codex_sdk_required
 from tests.sqlite_resources import SQLiteResourceScope
 
 
@@ -140,6 +141,66 @@ _CI_FAILURE_LOGGING = False
 _CI_LOG_TEXT_CHARS = 16384
 
 
+def _codex_sdk_skip_reason(report: pytest.CollectReport | pytest.TestReport) -> str | None:
+    if not report.skipped or hasattr(report, "wasxfail"):
+        return None
+    longrepr = report.longrepr
+    if isinstance(longrepr, tuple) and len(longrepr) == 3:
+        reason = str(longrepr[2])
+    else:
+        reason = report.longreprtext
+    lowered = reason.lower()
+    if "openai_codex" in lowered or "openai-codex" in lowered:
+        return reason
+    return None
+
+
+class _RequireCodexSdkPlugin:
+    """Fail the pytest session if any module or test skips for a missing Codex SDK."""
+
+    def __init__(self) -> None:
+        self._skips: dict[tuple[str, str], str] = {}
+
+    def _record(self, report: pytest.CollectReport | pytest.TestReport) -> None:
+        reason = _codex_sdk_skip_reason(report)
+        if reason is None:
+            return
+        location = report.nodeid or str(getattr(report, "fspath", "<unknown>"))
+        self._skips.setdefault((location, reason), reason)
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        self._record(report)
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        self._record(report)
+
+    def pytest_sessionfinish(
+        self, session: pytest.Session, exitstatus: int | pytest.ExitCode
+    ) -> None:
+        del exitstatus
+        if not self._skips:
+            return
+        if session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    def pytest_terminal_summary(
+        self,
+        terminalreporter: pytest.TerminalReporter,
+        exitstatus: int | pytest.ExitCode,
+        config: pytest.Config,
+    ) -> None:
+        del exitstatus, config
+        if not self._skips:
+            return
+        terminalreporter.write_sep(
+            "=",
+            f"{REQUIRE_CODEX_SDK_ENV}=1 rejected skipped Codex SDK test(s)",
+            red=True,
+        )
+        for location, reason in sorted(self._skips):
+            terminalreporter.write_line(f"  {location}: {reason}")
+
+
 def pytest_configure(config: pytest.Config) -> None:
     global _CI_FAILURE_LOGGING
     if os.environ.get(_RUNTIME_REQUIRE_POSTGRES_ENV_VAR, "").strip() not in {"", "0"}:
@@ -153,6 +214,8 @@ def pytest_configure(config: pytest.Config) -> None:
     except ValueError as exc:
         raise pytest.UsageError(str(exc)) from exc
     _postgres_container_image()
+    if codex_sdk_required() and not hasattr(config, "workerinput"):
+        config.pluginmanager.register(_RequireCodexSdkPlugin(), name="cayu_require_codex_sdk")
     if os.environ.get("GITHUB_ACTIONS") != "true" or not (
         config.getoption("splits", None) or config.getoption("ci_shard", None)
     ):

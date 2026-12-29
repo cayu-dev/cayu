@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.external_agent_sdk import require_or_skip_codex_sdk
 
 from cayu import CayuApp, EventType, RunRequest
 from cayu.budgets import BudgetLimit, ModelPrice, PriceBook
@@ -22,7 +23,7 @@ from cayu.external_agents import (
 )
 from cayu.tasks import InMemoryTaskStore
 
-pytest.importorskip("openai_codex.client")
+require_or_skip_codex_sdk()
 
 SECRET = "a-secret-for-this-test"
 

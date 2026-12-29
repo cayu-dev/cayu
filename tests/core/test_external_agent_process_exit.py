@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.external_agent_sdk import require_or_skip_vendor_sdk
 
 from cayu import CayuApp, RunRequest
 from cayu.deadlines import ExecutionDeadline
@@ -28,7 +29,7 @@ from cayu.tasks import InMemoryTaskStore, TaskQuery
 @pytest.mark.parametrize("exit_status", ["0", "1", "hold"])
 @pytest.mark.parametrize("strict", [False, True])
 def test_cli_exit_is_recorded_after_result(tmp_path, vendor, exit_status, strict):
-    pytest.importorskip("claude_agent_sdk" if vendor == "claude" else "openai_codex.client")
+    require_or_skip_vendor_sdk(vendor)
     cli = tmp_path / vendor
     fixture = Path(__file__).parents[1] / "fixtures/external_cli_exit.py"
     cli.write_text(
@@ -79,7 +80,7 @@ def test_cli_exit_is_recorded_after_result(tmp_path, vendor, exit_status, strict
 
 @pytest.mark.parametrize("vendor", ["claude", "codex"])
 def test_a_cli_its_host_stopped_after_the_result_says_so(tmp_path, vendor):
-    pytest.importorskip("claude_agent_sdk" if vendor == "claude" else "openai_codex.client")
+    require_or_skip_vendor_sdk(vendor)
     cli = tmp_path / vendor
     fixture = Path(__file__).parents[1] / "fixtures/external_cli_exit.py"
     cli.write_text(

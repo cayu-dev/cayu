@@ -493,6 +493,7 @@ steps:
       cp tests/core/test_external_local_launch.py "$external_root/"
       cp tests/core/test_external_linux_launch.py "$external_root/"
       mkdir -p "$external_root/tests/core"
+      cp tests/external_agent_sdk.py "$external_root/tests/"
       cp tests/core/test_external_agent_rejoin.py \
         tests/core/test_external_agent_budget_ordering.py \
         tests/core/external_agent_rejoin_support.py "$external_root/tests/core/"

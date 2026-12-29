@@ -176,3 +176,18 @@ jobs:
           # Keep private lock directories separate from other runner users on the host.
           TMPDIR: ${{ runner.temp }}
         run: python3 scripts/run_ci.py --lane postgres-18
+
+  # General shards skip the optional codex extra; this job installs it and fails on
+  # any test skipped for a missing openai_codex package.
+  codex_sdk:
+    name: Codex SDK tests (Python 3.14)
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Test Codex SDK integration
+        env:
+          # Keep private lock directories separate from other runner users on the host.
+          TMPDIR: ${{ runner.temp }}
+        run: python3 scripts/run_ci.py --lane codex-sdk

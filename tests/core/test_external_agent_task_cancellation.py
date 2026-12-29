@@ -15,6 +15,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 from tests.core.test_no_model_call_after_task_cancellation import CallingProvider, Job, Work, _agent
+from tests.external_agent_sdk import require_or_skip_vendor_sdk
 
 import cayu.external_agents.recording as recording
 from cayu import CayuApp, RunRequest, SessionStatus
@@ -67,7 +68,7 @@ for _ in range(400):
 def _adapter(tmp_path, vendor, environment):
     """The vendor's adapter with a stand-in CLI that runs ``_LOOP`` before it answers."""
 
-    pytest.importorskip("claude_agent_sdk" if vendor == "claude" else "openai_codex.client")
+    require_or_skip_vendor_sdk(vendor)
     (tmp_path / "loop.py").write_text(_LOOP)
     fixture = Path(__file__).parents[1] / "fixtures/external_cli_exit.py"
     cli = tmp_path / vendor

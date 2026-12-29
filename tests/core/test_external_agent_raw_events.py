@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from tests.external_agent_sdk import require_or_skip_codex_sdk, require_or_skip_vendor_sdk
 
 from cayu import CayuApp, RunRequest
 from cayu.budgets import BudgetLimit
@@ -36,7 +37,7 @@ HELD = "held-" + 'value"for\\this-test'
 def _run(tmp_path, vendor, *, failure="", unstorable="", deltas=0, budget_limits=(), **options):
     """Run the fake CLI; return (raised error, session, task, events)."""
 
-    pytest.importorskip("claude_agent_sdk" if vendor == "claude" else "openai_codex.client")
+    require_or_skip_vendor_sdk(vendor)
     cli = tmp_path / vendor
     fixture = Path(__file__).parents[1] / "fixtures/external_cli_events.py"
     cli.write_text(
@@ -312,7 +313,7 @@ def test_used_up_quota_waits_for_the_last_window_to_reset():
 def test_raw_events_are_stored_while_the_sdk_waits_with_one_executor_thread(tmp_path):
     """A store that needs the loop's executor isn't kept waiting by the SDK's own call."""
 
-    pytest.importorskip("openai_codex.client")
+    require_or_skip_codex_sdk()
     cli = tmp_path / "codex"
     cli.write_text(
         f'#!/bin/sh\nexport CLI_FAILURE=quota\nexec {shlex.quote(sys.executable)} {shlex.quote(str(_FIXTURE))} "$@"\n'
@@ -345,7 +346,7 @@ def test_raw_events_are_stored_while_the_sdk_waits_with_one_executor_thread(tmp_
 
 
 def test_a_run_whose_deadline_passes_while_codex_writes_on_still_ends(tmp_path):
-    pytest.importorskip("openai_codex.client")
+    require_or_skip_codex_sdk()
     cli = tmp_path / "codex"
     cli.write_text(
         f'#!/bin/sh\nexport CLI_FAILURE=flood\nexec {shlex.quote(sys.executable)} {shlex.quote(str(_FIXTURE))} "$@"\n'

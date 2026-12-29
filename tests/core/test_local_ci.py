@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import re
 import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -49,6 +51,7 @@ def test_workflow_routes_canonical_lanes_and_keeps_release_state_tag_only() -> N
         'python3 scripts/run_ci.py --lane general --shard "${{ matrix.shard }}"',
         "python3 scripts/run_ci.py --lane specialist",
         "python3 scripts/run_ci.py --lane postgres-18",
+        "python3 scripts/run_ci.py --lane codex-sdk",
         "python3 scripts/run_ci.py --lane sqlite-cancellation",
         "python3 scripts/run_ci.py --lane docker-coding",
         "python3 scripts/run_ci.py --lane package",
@@ -881,3 +884,259 @@ def test_docker_coding_lane_covers_every_docker_coding_image_test_module() -> No
         )
     }
     assert discovered == set(_RUNNER["_DOCKER_CODING_TESTS"])
+
+
+def test_codex_sdk_lane_installs_codex_extra_and_requires_the_sdk() -> None:
+    runner = _dry_runner()
+    _RUNNER["_run_codex_sdk"](runner)
+
+    commands = [item.command for item in runner.evidence]
+    assert commands[0] == "uv python install 3.14"
+    assert commands[1] == (
+        "uv sync --frozen --extra dev --extra server --extra codex --python 3.14"
+    )
+    pytest_cmd = commands[2]
+    assert pytest_cmd.startswith("env CAYU_REQUIRE_CODEX_SDK=1 uv run --no-sync pytest ")
+    assert f"-n {runner.test_workers} --dist worksteal -rs" in pytest_cmd
+    for path in _RUNNER["_CODEX_SDK_TESTS"]:
+        assert path in pytest_cmd
+
+    parsed = _RUNNER["_parse_args"](["--lane", "codex-sdk"])
+    assert parsed.lane == "codex-sdk"
+
+    workflow = (_ROOT / ".github" / "workflows" / "python-tests.yml").read_text(encoding="utf-8")
+    assert "\n  codex_sdk:\n" in workflow
+    codex_job = workflow.split("\n  codex_sdk:\n", 1)[1]
+    assert "vars.CI_RUNNER_ANCILLARY" in codex_job
+    assert "python3 scripts/run_ci.py --lane codex-sdk" in codex_job
+
+
+def test_codex_sdk_lane_covers_every_codex_sdk_test_module() -> None:
+    excluded = {
+        "tests/conftest.py",
+        "tests/external_agent_sdk.py",
+        # Injects a fake openai_codex.client module to confirm Codex runs cannot be kept.
+        "tests/core/test_external_agent_rejoin.py",
+        "tests/core/test_local_ci.py",
+    }
+    tokens = (
+        "openai_codex",
+        "codex_sdk_required",
+        "require_or_skip_codex_sdk",
+        "require_or_skip_vendor_sdk",
+    )
+    discovered = {
+        path.relative_to(_ROOT).as_posix()
+        for path in (_ROOT / "tests").rglob("*.py")
+        if path.relative_to(_ROOT).as_posix() not in excluded
+        and any(token in path.read_text(encoding="utf-8") for token in tokens)
+    }
+    assert discovered == set(_RUNNER["_CODEX_SDK_TESTS"])
+
+
+def _run_pytest_with_blocked_codex_sdk(
+    tmp_path: Path,
+    pytest_args: tuple[str, ...],
+    *,
+    basetemp_name: str,
+) -> subprocess.CompletedProcess[str]:
+    blocker = tmp_path / "block_codex_sdk"
+    blocker.mkdir(exist_ok=True)
+    (blocker / "sitecustomize.py").write_text(
+        "import sys\n"
+        "sys.modules['openai_codex'] = None\n"
+        "sys.modules['openai_codex.client'] = None\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    for name in ("CAYU_REQUIRE_CURRENT_TEST_DURATIONS", "CAYU_TEST_STORES", "PYTEST_ADDOPTS"):
+        env.pop(name, None)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(blocker), str(_ROOT), existing_pythonpath) if part
+    )
+    env["CAYU_REQUIRE_CODEX_SDK"] = "1"
+    basetemp = tmp_path / basetemp_name
+    return subprocess.run(
+        (
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:split",
+            "-p",
+            "no:cacheprovider",
+            "-rs",
+            "--basetemp",
+            str(basetemp),
+            *pytest_args,
+        ),
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_require_codex_sdk_fails_direct_import_and_transport_fallback_when_absent(
+    tmp_path: Path,
+) -> None:
+    collection = _run_pytest_with_blocked_codex_sdk(
+        tmp_path,
+        ("-n", "0", "tests/core/test_external_agent_codex_answers.py"),
+        basetemp_name="bt-direct-collect",
+    )
+    assert collection.returncode != 0
+    assert collection.returncode != pytest.ExitCode.NO_TESTS_COLLECTED
+    assert "openai_codex" in (collection.stdout + collection.stderr)
+
+    call_time = _run_pytest_with_blocked_codex_sdk(
+        tmp_path,
+        (
+            "-n",
+            "0",
+            "tests/core/test_external_agent_process_exit.py::"
+            "test_a_cli_its_host_stopped_after_the_result_says_so[codex]",
+        ),
+        basetemp_name="bt-direct-call",
+    )
+    assert call_time.returncode == pytest.ExitCode.TESTS_FAILED
+    assert "openai_codex" in (call_time.stdout + call_time.stderr)
+
+    transport = _run_pytest_with_blocked_codex_sdk(
+        tmp_path,
+        (
+            "-n",
+            "0",
+            "tests/core/test_external_transports.py::"
+            "test_the_next_frame_is_read_once_the_adapter_is_done_with_the_last",
+        ),
+        basetemp_name="bt-direct-transport",
+    )
+    assert transport.returncode == pytest.ExitCode.TESTS_FAILED
+    assert "openai_codex" in (transport.stdout + transport.stderr)
+
+
+@pytest.mark.parametrize("workers", ["0", "2"])
+def test_require_codex_sdk_session_hook_rejects_raw_codex_skips_but_allows_claude_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: str
+) -> None:
+    monkeypatch.setenv("CAYU_REQUIRE_CURRENT_TEST_DURATIONS", "1")
+    raw_collect = tmp_path / "test_raw_codex_collect.py"
+    raw_collect.write_text(
+        "import pytest\n"
+        'pytest.importorskip("openai_codex.client")\n'
+        "def test_never_runs():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    collect_result = _run_pytest_with_blocked_codex_sdk(
+        tmp_path,
+        ("-n", workers, "-p", "tests.conftest", str(raw_collect)),
+        basetemp_name=f"bt-raw-collect-{workers}",
+    )
+    assert collect_result.returncode == pytest.ExitCode.TESTS_FAILED
+    assert "CAYU_REQUIRE_CODEX_SDK=1 rejected skipped Codex SDK test(s)" in collect_result.stdout
+
+    raw_call = tmp_path / "test_raw_codex_call.py"
+    raw_call.write_text(
+        "import pytest\n"
+        "def test_codex_skip():\n"
+        '    pytest.importorskip("openai_codex.client")\n'
+        "def test_claude_skip():\n"
+        '    pytest.skip("could not import claude_agent_sdk")\n'
+        "def test_ok():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    call_result = _run_pytest_with_blocked_codex_sdk(
+        tmp_path,
+        ("-n", workers, "-p", "tests.conftest", str(raw_call)),
+        basetemp_name=f"bt-raw-call-{workers}",
+    )
+    assert call_result.returncode == pytest.ExitCode.TESTS_FAILED
+    assert "CAYU_REQUIRE_CODEX_SDK=1 rejected skipped Codex SDK test(s)" in call_result.stdout
+    assert "test_codex_skip" in call_result.stdout
+    summary = call_result.stdout.split(
+        "CAYU_REQUIRE_CODEX_SDK=1 rejected skipped Codex SDK test(s)", 1
+    )[1]
+    assert "test_claude_skip" not in summary
+
+    claude_only = tmp_path / "test_claude_only_skip.py"
+    claude_only.write_text(
+        "import pytest\n"
+        "def test_claude_skip():\n"
+        '    pytest.skip("could not import claude_agent_sdk")\n'
+        '@pytest.mark.xfail(reason="known openai_codex edge case")\n'
+        "def test_xfail_mentioning_codex():\n"
+        "    assert False\n"
+        "def test_ok():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    claude_result = _run_pytest_with_blocked_codex_sdk(
+        tmp_path,
+        ("-n", workers, "-p", "tests.conftest", str(claude_only)),
+        basetemp_name=f"bt-claude-only-{workers}",
+    )
+    assert claude_result.returncode == pytest.ExitCode.OK
+
+
+def test_package_coding_step_stages_external_agent_sdk_helper_for_isolated_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CAYU_REQUIRE_CURRENT_TEST_DURATIONS", "1")
+    steps = _load_package_steps(_ROOT / "scripts" / "package_ci_steps.yml")
+    step = next(
+        item
+        for item in steps
+        if item.name
+        == "Check built-wheel external-agent adapter with the newest allowed Claude Agent SDK"
+    )
+    assert 'cp tests/external_agent_sdk.py "$external_root/tests/"' in step.command
+
+    external_root = tmp_path / "external-agents"
+    (external_root / "tests" / "core").mkdir(parents=True)
+    shutil.copy2(_ROOT / "tests" / "external_agent_sdk.py", external_root / "tests")
+    for name in (
+        "test_external_agent_rejoin.py",
+        "test_external_agent_budget_ordering.py",
+        "external_agent_rejoin_support.py",
+    ):
+        shutil.copy2(_ROOT / "tests" / "core" / name, external_root / "tests" / "core")
+
+    env = os.environ.copy()
+    for name in (
+        "PYTHONPATH",
+        "CAYU_REQUIRE_CURRENT_TEST_DURATIONS",
+        "CAYU_TEST_STORES",
+        "PYTEST_ADDOPTS",
+    ):
+        env.pop(name, None)
+    result = subprocess.run(
+        (
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-n",
+            "0",
+            "-p",
+            "no:split",
+            "-p",
+            "no:cacheprovider",
+            "--basetemp",
+            str(tmp_path / "bt-package-collect"),
+            "tests/core/test_external_agent_budget_ordering.py",
+        ),
+        cwd=external_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test_codex_" in result.stdout

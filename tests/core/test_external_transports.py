@@ -9,6 +9,7 @@ from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
+from tests.external_agent_sdk import codex_sdk_required
 
 from cayu.external_agents import ExternalAgentError
 from cayu.external_agents import _codex_transport as transport
@@ -44,6 +45,8 @@ def _transport(frames):
     try:
         from openai_codex.client import CodexClient, CodexConfig
     except ImportError:
+        if codex_sdk_required():
+            raise
         client = type("Client", (BoundedCodexTransport, _Sdk), {})()
     else:
         client = type("Client", (BoundedCodexTransport, CodexClient), {})(

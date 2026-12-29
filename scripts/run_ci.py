@@ -53,6 +53,16 @@ _POSTGRES_18_TEST_ENV = {
     "CAYU_TEST_POSTGRES_VERSION": "18",
     ci_shard_plan.STORES_ENV: "all",
 }
+_CODEX_SDK_TEST_ENV = {"CAYU_REQUIRE_CODEX_SDK": "1"}
+_CODEX_SDK_TESTS = (
+    "tests/core/test_external_agent_budget_ordering.py",
+    "tests/core/test_external_agent_codex_answers.py",
+    "tests/core/test_external_agent_process_exit.py",
+    "tests/core/test_external_agent_raw_events.py",
+    "tests/core/test_external_agent_task_cancellation.py",
+    "tests/core/test_external_transports.py",
+    "tests/sandbox_broker/test_external_agent_handover.py",
+)
 # Pull request CI runs SQLite store variants; nightly and release runs pass all.
 _DEFAULT_STORES = "sqlite"
 _DEFAULT_TEST_WORKERS = ci_shard_plan.DEFAULT_WORKERS
@@ -824,6 +834,43 @@ def _run_postgres_18(runner: LocalCiRunner) -> None:
     )
 
 
+def _run_codex_sdk(runner: LocalCiRunner) -> None:
+    runner.run("Install Python 3.14 for Codex SDK tests", ("uv", "python", "install", "3.14"))
+    runner.run(
+        "Sync Python 3.14 Codex SDK test environment",
+        (
+            "uv",
+            "sync",
+            "--frozen",
+            "--extra",
+            "dev",
+            "--extra",
+            "server",
+            "--extra",
+            "codex",
+            "--python",
+            "3.14",
+        ),
+    )
+    runner.run(
+        "Python 3.14 Codex SDK tests",
+        (
+            "uv",
+            "run",
+            "--no-sync",
+            "pytest",
+            "-q",
+            "-n",
+            str(runner.test_workers),
+            "--dist",
+            "worksteal",
+            "-rs",
+            *_CODEX_SDK_TESTS,
+        ),
+        env=_CODEX_SDK_TEST_ENV,
+    )
+
+
 def _run_general_shards(runner: LocalCiRunner, *, jobs: int) -> None:
     shards = _general_shards(runner.stores)
     if jobs not in range(1, _MAX_GENERAL_SHARDS + 1):
@@ -878,6 +925,7 @@ def _run_python_suite(runner: LocalCiRunner, *, jobs: int) -> None:
     for lane in _specialist_lanes(runner.stores, (*_CI_SPECIALIST_FAMILIES, "qualification")):
         _run_specialist_lane(runner, lane)
     _run_postgres_18(runner)
+    _run_codex_sdk(runner)
 
 
 # The job stops after 5 minutes, so the 10 minutes pytest is set to wait before it prints every
@@ -1406,6 +1454,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
             "general",
             "specialist",
             "postgres-18",
+            "codex-sdk",
             "sqlite-cancellation",
             "fault-injection",
             "docker-coding",
@@ -1584,6 +1633,8 @@ def _run_ci_lane(args: argparse.Namespace) -> int:
             _run_docker_prerequisite(runner)
             _sync_python_test_environment(runner, browser=False)
             _run_postgres_18(runner)
+        elif args.lane == "codex-sdk":
+            _run_codex_sdk(runner)
         elif args.lane == "sqlite-cancellation":
             if args.python_version is None:
                 raise ValueError("--lane sqlite-cancellation requires --python-version")
