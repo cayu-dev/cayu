@@ -937,6 +937,30 @@ __all__ = [
 
 
 _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY = "incomplete_session_recovery_claim"
+# In the claim: the run epoch that the recovery's own fence starts.
+_CLAIMED_RUN_EPOCH_KEY = "run_epoch"
+# In the claim: the run it takes over, when only the claim that it replaces showed its loss.
+_LOST_RUN_EPOCH_KEY = "lost_run_epoch"
+
+
+def _recovery_of_run_is_lost(claim: Any, *, run_epoch: int, now: datetime) -> bool:
+    """Whether the recovery that fenced exactly this run let its claim expire.
+
+    A recovery stores the claim in the write that fences the run, and its owner only after that.
+    One whose process died in between left this as the only evidence. A claim about another run,
+    or a reservation whose fence never came, says nothing about this one, unless it replaced a
+    claim that did.
+    """
+
+    if not isinstance(claim, Mapping) or run_epoch not in (
+        claim.get(_CLAIMED_RUN_EPOCH_KEY),
+        claim.get(_LOST_RUN_EPOCH_KEY),
+    ):
+        return False
+    parsed = _incomplete_recovery_claim_from_checkpoint(
+        {_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY: dict(claim)}
+    )
+    return parsed is not None and parsed[1] <= now
 
 
 def _incomplete_recovery_claim_from_checkpoint(

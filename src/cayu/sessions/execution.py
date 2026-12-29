@@ -155,8 +155,10 @@ def execution_state(
     owner_only=False,
     owner,
     now,
+    recovery_claim=None,
 ):
     from cayu.sessions.records import SessionStatus
+    from cayu.sessions.recovery import _recovery_of_run_is_lost
 
     current = (
         owner is not None
@@ -164,10 +166,11 @@ def execution_state(
         and owner.run_epoch == run_epoch
     )
     live = current and execution_owner_is_live(owner, now)
+    lost = current or _recovery_of_run_is_lost(recovery_claim, run_epoch=run_epoch, now=now)
     if owner_only:
         # Admission needs the native owner even while terminal publication or
         # a retained gate gives the public projection a different state.
-        state = "executing" if live else "owner_lost" if current else "unknown"
+        state = "executing" if live else "owner_lost" if lost else "unknown"
     elif status in {SessionStatus.COMPLETED, SessionStatus.FAILED}:
         state = "terminal"
     elif waiting:
@@ -180,7 +183,7 @@ def execution_state(
         state = "terminal"
     elif status == SessionStatus.PENDING:
         state = "idle"
-    elif current:
+    elif lost:
         state = "owner_lost"
     else:
         # Older binaries and custom stores cannot attest an owner. Do not infer

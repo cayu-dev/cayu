@@ -404,6 +404,7 @@ _DURABLE_STRUCTURE_KEYS = (_DURABLE_STRUCTURE_STRING_FIELDS | _DURABLE_SHA256_ST
     "request_metadata",
     "source_run_epoch",
     "run_epoch",
+    "lost_run_epoch",
     "source_transcript_cursor",
     "status",
     "staged_terminals",

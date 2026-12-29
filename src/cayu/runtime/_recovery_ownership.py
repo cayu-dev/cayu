@@ -130,15 +130,19 @@ from cayu.sessions.records import (
     StoreTimeCheckpointTransform,
 )
 from cayu.sessions.recovery import (
+    _CLAIMED_RUN_EPOCH_KEY,
     _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY,
+    _LOST_RUN_EPOCH_KEY,
     SessionRunEnding,
     _incomplete_recovery_claim_from_checkpoint,
+    _recovery_of_run_is_lost,
 )
 from cayu.sessions.store import SessionStore
 
 if TYPE_CHECKING:
     from cayu.runtime._pending_profile_adoption import PendingProfileAdoption
 
+_RUNNING_STATUSES = frozenset({SessionStatus.RUNNING, SessionStatus.INTERRUPTING})
 _INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(minutes=5)
 
 _INCOMPLETE_RECOVERY_CLAIM_HEARTBEAT_INTERVAL_SECONDS = 30.0
@@ -597,13 +601,15 @@ class RecoveryOwnership:
         desired_checkpoint: dict[str, Any] | None = None
         reserved_checkpoint: dict[str, Any] | None = None
         reserved_session: Session | None = None
+        # The claim that shows that the current run is lost, when nothing else does.
+        evidence: Any = None
 
         def reserve(
             current_session: Session,
             checkpoint: dict[str, Any] | None,
             store_now: datetime,
         ) -> dict[str, Any] | None:
-            nonlocal desired_checkpoint, reserved_checkpoint, reserved_session
+            nonlocal desired_checkpoint, evidence, reserved_checkpoint, reserved_session
             from cayu.runtime._abandoned_session_recovery import require_abandoned_execution_matches
             from cayu.runtime._sandbox_discard import require_requested_run
 
@@ -615,6 +621,15 @@ class RecoveryOwnership:
             marker = desired.get(_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY)
             if type(marker) is not dict:
                 raise RuntimeError("Recovery reservation did not produce its claim marker.")
+            # Until the fenced run has an owner on record, this says whose loss ends it.
+            marker[_CLAIMED_RUN_EPOCH_KEY] = current_session.run_epoch + 1
+            claimed = (checkpoint or {}).get(_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY)
+            if _recovery_of_run_is_lost(
+                claimed, run_epoch=current_session.run_epoch, now=store_now
+            ):
+                # This one may die before its fence, and then the run is still that one.
+                evidence = copy_json_value(claimed, "incomplete_session_recovery_claim")
+                marker[_LOST_RUN_EPOCH_KEY] = current_session.run_epoch
             reserved = {} if checkpoint is None else copy_durable_record(checkpoint, "checkpoint")
             reserved[CHECKPOINT_SCHEMA_VERSION_KEY] = CURRENT_CHECKPOINT_SCHEMA_VERSION
             reserved[_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY] = copy_json_value(
@@ -644,16 +659,15 @@ class RecoveryOwnership:
                     checkpoint.get(_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY) != reserved_marker
                 ):
                     return None
-                if (
-                    current_session.run_epoch == reserved_session.run_epoch + 1
-                    and checkpoint == desired_checkpoint
-                ):
+                if current_session.run_epoch == reserved_session.run_epoch + 1:
                     # The fencing transition committed and only its
                     # acknowledgement was lost. Leave reconciliation authority
                     # intact for the caller.
                     return None
                 updated = copy_durable_record(checkpoint, "checkpoint")
                 updated.pop(_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY, None)
+                if evidence is not None:
+                    updated[_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY] = evidence
                 return updated
 
             await self._session_store.reserve_stalled_run_recovery(
@@ -1319,9 +1333,38 @@ class RecoveryOwnership:
             persisted_claim = _incomplete_recovery_claim_from_checkpoint(checkpoint)
             return persisted_claim is not None and persisted_claim[0] == claim_id
 
+        async def run_has_an_owner() -> bool:
+            """Whether the claim can go without leaving a run that nothing shows to be lost.
+
+            A recovery that gives up before its owner was stored, or whose owner couldn't be,
+            stores one now that has let go. If that fails too, the claim has to expire.
+            """
+
+            presence = self._session_control.execution_presence
+            if (
+                recovery_run_epoch is None
+                or not self._session_store.supports_session_execution
+                or presence.holds(session_id, run_epoch=recovery_run_epoch)
+            ):
+                return True
+            session = await self._session_store.load(session_id)
+            if (
+                session is None
+                or session.run_epoch != recovery_run_epoch
+                or session.status not in _RUNNING_STATUSES
+                or not await exact_recovery_claim_is_still_persisted()
+            ):
+                return True
+            if authority.run_fence.retired:
+                return False
+            with authority.run_fence.activate():
+                return await presence.leave_on_record(session)
+
         async def release_recovery_claim() -> None:
             nonlocal claim_release_completed
             try:
+                if not await run_has_an_owner():
+                    return
                 await self.release_claim(session_id, claim_id)
             except BaseException as release_failure:
                 release_cancellation = (
@@ -1387,7 +1430,8 @@ class RecoveryOwnership:
                 claim_release_completed = True
 
         async def release_recovery_presence() -> None:
-            if claim_release_completed:
+            # A claim that ran nothing and can't be removed expires, if no heartbeat goes on.
+            if claim_release_completed or claim_has_not_dispatched_work:
                 # Worker quiescence and exact claim removal precede liveness
                 # release. Do not let a retired heartbeat fence an immediate
                 # retry or outlive the store that public recovery returns to.
@@ -1768,6 +1812,8 @@ class RecoveryOwnership:
                             lambda: self.release_claim(
                                 session.id,
                                 claim_id,
+                                # The fence may have committed, and only its answer is lost.
+                                unless_run_epoch=claim_run_epoch,
                             ),
                         ),
                     ),
@@ -2149,7 +2195,11 @@ class RecoveryOwnership:
         self,
         session_id: str,
         claim_id: str,
+        *,
+        unless_run_epoch: int | None = None,
     ) -> None:
+        """Remove the claim, but not once its fence has started ``unless_run_epoch``."""
+
         worker_key = (session_id, claim_id)
         workers = self._recovery_claim_workers.get(worker_key)
         if workers is not None:
@@ -2160,13 +2210,13 @@ class RecoveryOwnership:
         no_owned_claim = _IncompleteRecoveryClaimLost("Recovery claim is no longer retained.")
 
         def release_claim(
-            _session: Session,
+            session: Session,
             checkpoint: dict[str, Any] | None,
         ) -> dict[str, Any] | None:
             if checkpoint is None:
                 raise no_owned_claim
             existing = _incomplete_recovery_claim_from_checkpoint(checkpoint)
-            if existing is None or existing[0] != claim_id:
+            if existing is None or existing[0] != claim_id or session.run_epoch == unless_run_epoch:
                 raise no_owned_claim
             updated = copy_durable_record(checkpoint, "checkpoint")
             updated.pop(_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY, None)

@@ -1197,15 +1197,22 @@ def test_a_recovery_that_dies_after_any_write_is_finished_by_the_next(
         half = slice(0, 2) if died == "claiming" else slice(2, None)
         for name, copy, left in copies[half]:
             app, hook = copy.app()
+            if entry == "orphans" and died == "claiming":
+                # As long as its claim runs, the first recovery may still be alive.
+                copy.hours -= 1
+                await _finish(app, session_id, entry)
+                assert await _state(copy, [hook], session_id) == left
+                copy.hours += 1
+                direct = copy.copy(f"direct-{name}")
             await _finish(app, session_id, entry)
-            if entry == "orphans" and name == "fence_run_and_transform_checkpoint":
-                # The claim replaced the run and died before recording itself as the new
-                # run's owner. A sweep takes only a run whose owner is proved gone, so it
-                # leaves any session lost here to a direct recovery.
-                assert await _state(copy, [], session_id) == left
-                await _finish(app, session_id, "recover")
             await _finish(app, session_id, entry)
             ending = await _state(copy, [hook], session_id)
+            if entry == "orphans" and died == "claiming":
+                app_there, hook_there = direct.app()
+                await _finish(app_there, session_id, "recover")
+                assert ending == await _state(direct, [hook_there], session_id)
+                await app_there.aclose()
+                await direct.close()
             assert ending["status"] is SessionStatus.INTERRUPTED
             assert _count(ending, EventType.INTERACTION_COMPLETED) == 1, name
             assert _count(ending, EventType.SESSION_INTERRUPTED) == 1, name
@@ -1226,7 +1233,10 @@ def test_a_recovery_that_dies_after_any_write_is_finished_by_the_next(
     asyncio.run(asyncio.wait_for(scenario(), 300))
 
 
-@pytest.mark.parametrize("entry", ["recover_incomplete_session", "recover_abandoned_sessions"])
+@pytest.mark.parametrize(
+    "entry",
+    ["recover_incomplete_session", "recover_abandoned_sessions", "reconcile_orphaned_sessions"],
+)
 @pytest.mark.parametrize(
     ("lost", "write"),
     [
@@ -1260,14 +1270,15 @@ def test_after_a_dead_recovery_only_another_recovery_finishes_the_half_published
         for _ in range(2):
             with pytest.raises(SessionRunFenced):
                 await _stop(app, session_id)
-        if lost == "half" and not claimed_only:
-            # Nothing proves that the owner is gone, so a sweep leaves the session alone.
-            assert await app.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+        # As long as its claim runs, the first recovery may still be alive.
+        copy.hours -= 1
+        await _finish(app, session_id, "orphans")
+        copy.hours += 1
         assert await _state(copy, [hook], session_id) == left
         if entry == "recover_incomplete_session":
             result = await _recover(app, session_id)
         else:
-            [result] = await app.recover_abandoned_sessions(inactive_for_seconds=0)
+            [result] = await getattr(app, entry)(inactive_for_seconds=0)
             assert await app.drain_background_interruptions(timeout_s=10)
         assert _FINALIZED[0] in result.actions
         await _assert_stopped_once(copy, [hook], session_id)

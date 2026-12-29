@@ -7580,7 +7580,8 @@ class IncompleteSessionRecovery:
 
         ``live`` when this process runs the session or the store records a live owner
         for the run; ``lost`` when it records an owner for this run whose lease lapsed
-        or whose process died; ``unattested`` when it records none (a custom store,
+        or whose process died, or only the expired claim of the recovery that fenced it;
+        ``unattested`` when it records none (a custom store,
         or a run an older release started), which proves nothing either way.
         """
 

@@ -2062,16 +2062,25 @@ def test_a_recovery_that_dies_after_any_write_is_finished_by_the_next(
             assert (hooks, removed) == (0, 0)
             factory = _Factory(resource="deferred", root=tmp_path)
             app, hook, _ = _app(copy, factory=factory)
-            before = await _state(copy, [], session_id, stage)
+            if entry == "orphans" and died == "claiming":
+                before = await _state(copy, [hook], session_id, stage)
+                # As long as its claim runs, the first recovery may still be alive.
+                copy.hours -= 1
+                await _finish(app, session_id, entry)
+                assert await _state(copy, [hook], session_id, stage) == before
+                copy.hours += 1
+                direct = copy.copy(f"direct-{name}")
             await _finish(app, session_id, entry)
-            if entry == "orphans" and name == "fence_run_and_transform_checkpoint":
-                # The claim replaced the run and died before recording itself as the new
-                # run's owner. A sweep takes only a run whose owner is proved gone, so it
-                # leaves any session lost here to a direct recovery.
-                assert await _state(copy, [], session_id, stage) == before
-                await _finish(app, session_id, "recover")
             await _finish(app, session_id, entry)
             ending = await _state(copy, [hook], session_id, stage)
+            if entry == "orphans" and died == "claiming":
+                there = _Factory(resource="deferred", root=tmp_path)
+                app_there, hook_there, _ = _app(direct, factory=there)
+                await _finish(app_there, session_id, "recover")
+                assert ending == await _state(direct, [hook_there], session_id, stage)
+                assert there.removed == ["one"]
+                await app_there.aclose()
+                await direct.close()
             assert ending["status"] is SessionStatus.INTERRUPTED
             assert (ending["call"], ending["charged"]) == (_INTERRUPTED_CALL, _CHARGED)
             for kind in _ONCE:

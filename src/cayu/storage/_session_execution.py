@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from cayu._validation import require_clean_nonblank
 from cayu.sessions._ending_run import leaves_ending_run
 from cayu.sessions._process_liveness import execution_owner_is_live
 from cayu.sessions.execution import _ExecutionOwner, execution_state
-from cayu.sessions.recovery import SessionRunEnding
+from cayu.sessions.recovery import _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY, SessionRunEnding
 
 SQLITE_EXECUTION_DDL = """
 CREATE TABLE IF NOT EXISTS cayu_session_execution_owners (
@@ -217,6 +218,7 @@ class MemorySessionExecutionMixin(_EndedRunCheck):
                 and checkpoint.get("foreground_child_wait") is not None,
                 owner=self._execution_owners.get(session_id),
                 now=self._ownership_clock(),
+                recovery_claim=checkpoint.get(_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY),
             )
 
 
@@ -341,8 +343,8 @@ class SQLiteSessionExecutionMixin(_EndedRunCheck):
 
         def query(connection):
             row = connection.execute(
-                "SELECT s.id, s.instance_id, s.run_epoch, s.status, c.pending_action_flags, o.owner_json FROM cayu_sessions s LEFT JOIN cayu_checkpoints c ON c.session_id = s.id LEFT JOIN cayu_session_execution_owners o ON o.session_id = s.id WHERE s.id = ?",
-                (session_id,),
+                "SELECT s.id, s.instance_id, s.run_epoch, s.status, c.pending_action_flags, o.owner_json, CASE WHEN ? OR s.status IN ('running', 'interrupting') THEN json_extract(c.state_json, '$.incomplete_session_recovery_claim') END FROM cayu_sessions s LEFT JOIN cayu_checkpoints c ON c.session_id = s.id LEFT JOIN cayu_session_execution_owners o ON o.session_id = s.id WHERE s.id = ?",
+                (not include_waits, session_id),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Session not found: {session_id}")
@@ -356,6 +358,7 @@ class SQLiteSessionExecutionMixin(_EndedRunCheck):
                 waiting_for_child=include_waits and bool((row[4] or 0) & 8),
                 owner=None if row[5] is None else _ExecutionOwner.model_validate_json(row[5]),
                 now=self._ownership_clock(),
+                recovery_claim=None if row[6] is None else json.loads(row[6]),
             )
 
         return await self._run_read(query)
@@ -481,8 +484,8 @@ class PostgresSessionExecutionMixin:
         await self._ensure_ready()
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(
-                "SELECT s.id, s.instance_id, s.run_epoch, s.status, c.pending_action_flags, o.owner_json FROM cayu_sessions s LEFT JOIN cayu_checkpoints c ON c.session_id = s.id LEFT JOIN cayu_session_execution_owners o ON o.session_id = s.id WHERE s.id = %s",
-                (session_id,),
+                "SELECT s.id, s.instance_id, s.run_epoch, s.status, c.pending_action_flags, o.owner_json, CASE WHEN %s OR s.status IN ('running', 'interrupting') THEN c.state->'incomplete_session_recovery_claim' END FROM cayu_sessions s LEFT JOIN cayu_checkpoints c ON c.session_id = s.id LEFT JOIN cayu_session_execution_owners o ON o.session_id = s.id WHERE s.id = %s",
+                (not include_waits, session_id),
             )
             row = await cur.fetchone()
             if row is None:
@@ -498,4 +501,5 @@ class PostgresSessionExecutionMixin:
                 waiting_for_child=include_waits and bool((row[4] or 0) & 8),
                 owner=None if row[5] is None else _ExecutionOwner.model_validate(row[5]),
                 now=now,
+                recovery_claim=row[6],
             )

@@ -645,6 +645,8 @@ for every session that process runs), the application's `owner_label`, `run_epoc
 progress. No hostname, process id, prompt or tool argument is included. `local_owner`
 is true only when the server that answered runs the session itself; a store read
 directly always reports `false`. Reading never renews the lease.
+A run whose recovery died before it was stored as the owner is `owner_lost` too, once that
+recovery's claim has expired. Nothing names an owner then.
 
 `cayu session list --owner-lost` lists the running and interrupting sessions whose
 `execution.state` is `owner_lost`, newest activity first, each row with its

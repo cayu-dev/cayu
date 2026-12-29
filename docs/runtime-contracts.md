@@ -2747,6 +2747,8 @@ runtime writes; it does not prove an external call stopped and never authorizes
 replay. Native session invocation admission protects a later successor run, and
 recovery leaves newly attached tasks to their own lifecycle. An inherited task ID
 is attribution, not proof that that task's current attempt belongs to the old run.
+A recovery whose process died after it fenced the run, before an owner of it was stored, is
+attested by its claim: once that has expired, the run counts as lost.
 A live owner or unattested fresh run is left alone. An unfinished attached task
 remains with the task worker's separate expired-handoff recovery. One session's
 failure is reported with a `failed` action

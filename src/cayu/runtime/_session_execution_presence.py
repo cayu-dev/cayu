@@ -52,6 +52,35 @@ class SessionExecutionPresence:
         if not any(key[0] == session_id for key in self.groups):
             self.progress.pop(session_id, None)
 
+    def holds(self, session_id, *, run_epoch) -> bool:
+        """Whether this process has stored itself as the owner of the run and still keeps it."""
+
+        return any(key[0] == session_id and key[2] == run_epoch for key in self.groups)
+
+    async def leave_on_record(self, session) -> bool:
+        """Store this process as an owner that has let go of the run, with no heartbeat.
+
+        For a recovery that gives up a run which has no owner on record. If only the second
+        write fails, the owner's lease ends by itself, since nothing renews it.
+        """
+
+        owner = await self._store_owner(session)
+        if owner is None:
+            return False
+        await self.store._release_session_execution(owner)
+        return True
+
+    async def _store_owner(self, session, *, task_id=None):
+        return await self.store._claim_session_execution(
+            session.id,
+            token=uuid4().hex,
+            owner_id=process_owner_id(),
+            process_identity=current_process_identity(),
+            owner_kind=current_execution_owner_kind(task_id=task_id),
+            owner_label=self.config.owner_label,
+            lease_seconds=self.config.lease_seconds,
+        )
+
     async def ensure(self, session, *, task_id=None):
         if not self.store.supports_session_execution:
             return
@@ -60,15 +89,7 @@ class SessionExecutionPresence:
             return
         self.bind(session.id)
         try:
-            owner = await self.store._claim_session_execution(
-                session.id,
-                token=uuid4().hex,
-                owner_id=process_owner_id(),
-                process_identity=current_process_identity(),
-                owner_kind=current_execution_owner_kind(task_id=task_id),
-                owner_label=self.config.owner_label,
-                lease_seconds=self.config.lease_seconds,
-            )
+            owner = await self._store_owner(session, task_id=task_id)
         except Exception as exc:
             # Presence is observational: a failed claim must not abort the run
             # or recovery that owns the session. The run fence still guards it.

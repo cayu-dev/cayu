@@ -42,6 +42,9 @@ NOT_CHECKPOINT_KEYS = frozenset(
         "no_progress",
         "progress",
         "summary_start",
+        # In ``incomplete_session_recovery_claim``.
+        "lost_run_epoch",
+        "run_epoch",
         # In ``pending_completion_finalization``.
         "turn_completed",
         # In its ``discarded`` and in ``settled_copy_back``.
