@@ -686,6 +686,7 @@ _DECLARED_FIXED_CONTROLS: Mapping[
     },
     EventType.MODEL_COMPLETED: {
         ("purpose",): frozenset({"context_compaction"}),
+        ("stream_cleanup_failed",): frozenset({True, False}),
         ("budget_settlements", "*", "settlement_kind"): _BUDGET_SETTLEMENT_KIND_VALUES,
         ("budget_settlements", "*", "status"): _BUDGET_RESERVATION_STATUS_VALUES,
         ("budget_settlements", "*", "pricing", "match"): _PRICING_MATCH_VALUES,

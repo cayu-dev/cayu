@@ -215,6 +215,12 @@ def _non_turn_model_completion_event(
     return copy_event(event).model_copy(update={"payload": payload}, deep=True)
 
 
+def _model_completion_event_with_stream_cleanup_failed(event: Event) -> Event:
+    payload = copy_durable_json_object(event.payload, "model_completion_payload")
+    payload["stream_cleanup_failed"] = True
+    return copy_event(event).model_copy(update={"payload": payload}, deep=True)
+
+
 def _validate_model_completion_publication_result(
     request: ModelCompletionPublicationRequest,
     result: ModelCompletionPublicationResult,

@@ -44,6 +44,8 @@ _NATIVE_MODEL_ADMISSION_STATE = "_cayu_native_model_admission"
 _NATIVE_MODEL_ADMISSION_TOKEN = object()
 _STREAM_CLEANUP_CANCELLATION_STATE = "_cayu_provider_stream_cleanup_cancellation"
 _STREAM_CLEANUP_CANCELLATION_TOKEN = object()
+_CLEANUP_ONLY_STREAM_ERROR_STATE = "_cayu_cleanup_only_provider_stream_error"
+_CLEANUP_ONLY_STREAM_ERROR_TOKEN = object()
 _STREAM_CLEANUP_CANCELLATION_NOTE = (
     "Provider stream cleanup was cancelled after a provider operation failure."
 )
@@ -123,6 +125,13 @@ def native_model_admission_deadline(failure: BaseException | None) -> ExecutionD
 @dataclass(frozen=True, slots=True)
 class _StreamCleanupCancellationHandoff:
     """Authenticated evidence that real cancellation interrupted stream cleanup."""
+
+    token: object
+
+
+@dataclass(frozen=True, slots=True)
+class _CleanupOnlyStreamErrorHandoff:
+    """Authenticated evidence that only stream cleanup failed after normal exit."""
 
     token: object
 
@@ -409,19 +418,59 @@ def stream_cleanup_cancelled_after_provider_failure(
     )
 
 
+def _mark_cleanup_only_provider_stream_error(
+    failure: ProviderStreamCleanupError,
+) -> ProviderStreamCleanupError:
+    """Authenticate a cleanup-only provider stream close failure."""
+
+    if not set_exception_state(
+        failure,
+        _CLEANUP_ONLY_STREAM_ERROR_STATE,
+        _CleanupOnlyStreamErrorHandoff(token=_CLEANUP_ONLY_STREAM_ERROR_TOKEN),
+    ):
+        raise RuntimeError("Could not retain cleanup-only provider stream error provenance.")
+    return failure
+
+
+def is_cleanup_only_provider_stream_error(failure: BaseException | None) -> bool:
+    """Return whether ``failure`` is an authenticated cleanup-only stream close error."""
+
+    if type(failure) is not ProviderStreamCleanupError:
+        return False
+    handoff = exception_state(failure, _CLEANUP_ONLY_STREAM_ERROR_STATE)
+    return (
+        type(handoff) is _CleanupOnlyStreamErrorHandoff
+        and handoff.token is _CLEANUP_ONLY_STREAM_ERROR_TOKEN
+    )
+
+
+def preserve_cleanup_only_provider_stream_error(
+    source: BaseException,
+    target: ProviderStreamCleanupError,
+) -> ProviderStreamCleanupError:
+    """Copy authenticated cleanup-only provenance onto a cloned cleanup error."""
+
+    if is_cleanup_only_provider_stream_error(source):
+        return _mark_cleanup_only_provider_stream_error(target)
+    return target
+
+
 def _provider_stream_cleanup_error(
     operation_failure: BaseException | None = None,
 ) -> ProviderStreamCleanupError:
     """Build a terminal detached classification for unsafe stream cleanup."""
 
+    cleanup_only = operation_failure is None or is_cleanup_only_provider_stream_error(
+        operation_failure
+    )
     message = (
         "Provider stream cleanup failed."
-        if operation_failure is None
+        if cleanup_only
         else "Provider stream cleanup failed after a provider operation failure."
     )
     provider = "unknown"
     status_code: int | None = None
-    error_type: str | None = "ProviderStreamCleanupError" if operation_failure is None else None
+    error_type: str | None = "ProviderStreamCleanupError" if cleanup_only else None
     error_code: str | None = None
     request_id: str | None = None
     if isinstance(operation_failure, ModelProviderError):
@@ -444,11 +493,11 @@ def _provider_stream_cleanup_error(
         except BaseException:
             provider = "unknown"
             status_code = None
-            error_type = None
+            error_type = "ProviderStreamCleanupError" if cleanup_only else None
             error_code = None
             request_id = None
     try:
-        return ProviderStreamCleanupError(
+        failure = ProviderStreamCleanupError(
             message,
             provider=provider,
             status_code=status_code,
@@ -458,11 +507,14 @@ def _provider_stream_cleanup_error(
             retryable=False,
         )
     except BaseException:
-        return ProviderStreamCleanupError(
+        failure = ProviderStreamCleanupError(
             message,
             provider="unknown",
             retryable=False,
         )
+    if cleanup_only:
+        _mark_cleanup_only_provider_stream_error(failure)
+    return failure
 
 
 def _raise_detached_provider_stream_cleanup_error(
@@ -1081,6 +1133,8 @@ __all__ = [
     "detach_credential_safe_provider_cancellation",
     "detach_provider_call_traceback",
     "detach_provider_stream_traceback",
+    "is_cleanup_only_provider_stream_error",
+    "preserve_cleanup_only_provider_stream_error",
     "provider_cancellation_failures",
     "release_provider_stream_cleanup",
     "reserve_provider_stream_cleanup",

@@ -33,7 +33,6 @@ from cayu.providers import (
     ProviderProgressKind,
     ProviderStreamDeadlineEvidence,
 )
-from cayu.providers._credential_boundary import ProviderStreamCleanupError
 from cayu.runtime._model_completion_contracts import (
     ModelCompletionManualRecoveryRequired,
     ModelCompletionRecoveryContext,
@@ -1008,7 +1007,7 @@ def test_reconnect_stops_and_closes_stream_after_terminal_event() -> None:
     asyncio.run(scenario())
 
 
-def test_reconnect_cleanup_failure_preserves_non_turn_completion_and_usage() -> None:
+def test_reconnect_cleanup_failure_preserves_turn_completion_and_usage() -> None:
     async def scenario() -> None:
         store = InMemorySessionStore()
         provider = _TerminalThenBlockingProvider(close_error=RuntimeError("provider close failed"))
@@ -1022,14 +1021,14 @@ def test_reconnect_cleanup_failure_preserves_non_turn_completion_and_usage() -> 
         app.register_provider(provider, default=True)
         app.register_agent(AgentSpec(name="assistant", model="fake-model"))
 
-        with pytest.raises(ProviderStreamCleanupError):
-            await app.recover_incomplete_session(
-                IncompleteSessionRecoveryRequest(
-                    session_id=session_id,
-                    inactive_for_seconds=0,
-                )
+        recovered = await app.recover_incomplete_session(
+            IncompleteSessionRecoveryRequest(
+                session_id=session_id,
+                inactive_for_seconds=0,
             )
+        )
 
+        assert recovered.status is SessionStatus.INTERRUPTED
         assert provider.adapter.start_calls == 0
         assert len(provider.adapter.reconnect_calls) == 1
         assert provider.adapter.reconnect_events is not None
@@ -1038,12 +1037,13 @@ def test_reconnect_cleanup_failure_preserves_non_turn_completion_and_usage() -> 
         completed = [event for event in stored if event.type is EventType.MODEL_COMPLETED]
         assert len(completed) == 1
         assert completed[0].payload["usage_metrics"]["total_tokens"] == 5
-        assert completed[0].payload["step_classification"]["type"] == "failed"
-        assert completed[0].payload["transcript_cursor"] == 1
-        assert EventType.PROVIDER_OPERATION_RECONCILED not in {event.type for event in stored}
+        assert completed[0].payload["step_classification"]["type"] == "final"
+        assert completed[0].payload["stream_cleanup_failed"] is True
+        assert completed[0].payload["transcript_cursor"] == 2
+        assert EventType.PROVIDER_OPERATION_RECONCILED in {event.type for event in stored}
         transcript = await store.load_transcript(session_id)
-        assert len(transcript) == 1
-        assert transcript[0].role == "user"
+        assert [message.role for message in transcript] == ["user", "assistant"]
+        assert transcript[-1].content[0].text == "hel"
         usage = session_usage_summary(session_id, stored)
         assert usage.model_steps == 1
         assert usage.usage.total_tokens == 5

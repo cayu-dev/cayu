@@ -42,6 +42,7 @@ from cayu.providers._credential_boundary import (
     _raise_detached_provider_stream_cleanup_error,
     aclosing_provider_stream,
     credential_safe_provider_cancellation,
+    preserve_cleanup_only_provider_stream_error,
     provider_cancellation_failures,
     stream_cleanup_cancelled_after_provider_failure,
 )
@@ -303,6 +304,7 @@ async def _aiter_unclosed_response_bytes(
             deadline = asyncio.timeout_at(drain_deadline) if drain_deadline is not None else None
             read_cancelled = False
             read_cleanup_failed = False
+            read_operation_failed = False
             try:
                 if deadline is None:
                     chunk = await anext(iterator)
@@ -315,7 +317,15 @@ async def _aiter_unclosed_response_bytes(
                             # own cancellation to TimeoutError. A transport's own
                             # TimeoutError must never acquire drain-expiry authority.
                             read_cancelled = True
-                            read_cleanup_failed = bool(provider_cancellation_failures(exc)) or (
+                            cancellation_failures = provider_cancellation_failures(exc)
+                            read_operation_failed = any(
+                                failure.get("phase") != "provider_stream_cleanup"
+                                for failure in cancellation_failures
+                            ) or (
+                                not cancellation_failures
+                                and stream_cleanup_cancelled_after_provider_failure(exc)
+                            )
+                            read_cleanup_failed = bool(cancellation_failures) or (
                                 stream_cleanup_cancelled_after_provider_failure(exc)
                             )
                             raise
@@ -325,7 +335,13 @@ async def _aiter_unclosed_response_bytes(
                 if deadline is not None and deadline.expired() and read_cancelled:
                     if read_cleanup_failed:
                         _raise_detached_provider_stream_cleanup_error(
-                            _provider_stream_cleanup_error()
+                            _provider_stream_cleanup_error(
+                                RuntimeError(
+                                    "Provider stream failed before post-terminal drain cleanup."
+                                )
+                                if read_operation_failed
+                                else None
+                            )
                         )
                     return
                 raise
@@ -1652,11 +1668,14 @@ def credential_safe_provider_exception(
             stream_cleanup_failed=exc.stream_cleanup_failed,
         )
     if isinstance(exc, ProviderStreamCleanupError):
-        return ProviderStreamCleanupError(
-            message,
-            **common,
-            retryable=False,
-            retry_after_s=source.retry_after_s if source is not None else None,
+        return preserve_cleanup_only_provider_stream_error(
+            exc,
+            ProviderStreamCleanupError(
+                message,
+                **common,
+                retryable=False,
+                retry_after_s=source.retry_after_s if source is not None else None,
+            ),
         )
     safe = ModelProviderError(
         message,

@@ -55,6 +55,7 @@ from cayu.messages import (
 from cayu.providers._api_keys import resolve_api_key
 from cayu.providers._config import positive_finite_seconds
 from cayu.providers._credential_boundary import (
+    ProviderStreamCleanupError,
     aclosing_provider_stream,
     close_provider_stream_after_deadline,
     detach_provider_call_traceback,
@@ -1200,7 +1201,7 @@ class _OpenAIBackgroundOperationAdapter(ProviderOperationAdapter):
                 extra_headers=self._provider.extra_headers,
             ),
         )
-        if type(safe) is ModelStreamDeadlineError:
+        if type(safe) is ModelStreamDeadlineError or isinstance(safe, ProviderStreamCleanupError):
             return safe
         if isinstance(exc, OpenAIProtocolError):
             fields = protocol_exception_fields(

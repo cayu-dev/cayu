@@ -598,7 +598,8 @@ def test_native_runtime_settles_terminal_drain_before_dispatching_tools(
         failures = []
         bodies = []
         effects = []
-        expected_requests = 2 if drain_failure is None else 1
+        succeeds = drain_failure in (None, "cleanup")
+        expected_requests = 2 if succeeds else 1
 
         class FailureSource:
             def __init__(self, source):
@@ -768,14 +769,14 @@ def test_native_runtime_settles_terminal_drain_before_dispatching_tools(
                             await asyncio.sleep(0.001)
                     assert not failures
                     assert requests == expected_requests
-                    assert effects == (["effect"] if drain_failure is None else [])
-                    if drain_failure is None:
+                    assert effects == (["effect"] if succeeds else [])
+                    if succeeds:
                         assert events[-1].type is EventType.SESSION_COMPLETED
                         assert not any(e.type is EventType.MODEL_ERROR for e in events)
                     else:
                         assert events[-1].type is EventType.SESSION_FAILED
                         assert not any(e.type is EventType.TOOL_CALL_STARTED for e in events)
-                        assert "synthetic private" not in str([e.payload for e in events])
+                    assert "synthetic private" not in str([e.payload for e in events])
                     assert not any(e.type is EventType.MODEL_RETRY for e in events)
                     if not socket:
                         assert all(body.closed and body.tail_read for body in bodies)
@@ -784,11 +785,16 @@ def test_native_runtime_settles_terminal_drain_before_dispatching_tools(
                     assert len(completed) == expected_requests
                     assert completed[0].payload["usage_metrics"]["input_tokens"] == 2
                     assert completed[0].payload["usage_metrics"]["output_tokens"] == 1
+                    if drain_failure == "cleanup":
+                        assert all(
+                            event.payload.get("stream_cleanup_failed") is True
+                            for event in completed
+                        )
                     await store.close()
                     reopened = sqlite_resources.own(SQLiteSessionStore(path))
                     assert await reopened.load_events("terminal_probe") == durable
                     assert requests == expected_requests
-                    assert effects == (["effect"] if drain_failure is None else [])
+                    assert effects == (["effect"] if succeeds else [])
                     await provider.aclose()
         finally:
             if server is not None:

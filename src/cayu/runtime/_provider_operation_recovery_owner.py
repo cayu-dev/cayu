@@ -39,7 +39,10 @@ from cayu.execution_profiles import (
 from cayu.execution_units import ModelAttemptIdentity
 from cayu.memory.evidence import ContextExposureEvidenceKind, ContextExposureState
 from cayu.messages import Message
-from cayu.providers._credential_boundary import aclosing_provider_stream
+from cayu.providers._credential_boundary import (
+    aclosing_provider_stream,
+    is_cleanup_only_provider_stream_error,
+)
 from cayu.providers._http import (
     bind_provider_error_workload_redactor,
     reset_provider_error_workload_redactor,
@@ -83,6 +86,7 @@ from cayu.runtime._model_completion_delivery import (
     _combine_authoritative_model_failure,
     _combine_post_completion_failures,
     _durable_assistant_step_result,
+    _model_completion_event_with_stream_cleanup_failed,
     _non_turn_model_completion_event,
     _publish_model_completion,
     _take_model_completion_cancellation,
@@ -1406,6 +1410,7 @@ class ProviderOperationRecoveryOwner:
         recovery_task = asyncio.current_task()
         recovery_cancellation_baseline = 0 if recovery_task is None else recovery_task.cancelling()
         post_completion_failure: BaseException | None = None
+        stream_cleanup_failed = False
 
         async def pending_recovery_result(
             status: ProviderOperationStatus,
@@ -1857,7 +1862,10 @@ class ProviderOperationRecoveryOwner:
             reconnect_protocol_failure: Exception | None = None
             reconnect_deadline_failure: ModelStreamDeadlineError | None = None
             try:
-                async with aclosing_provider_stream(connection.events) as reconnect_events:
+                async with aclosing_provider_stream(
+                    connection.events,
+                    cancellation_baseline=recovery_cancellation_baseline,
+                ) as reconnect_events:
                     if connection.state != operation.state:
                         reconnect_unavailable = (
                             ProviderOperationUnavailableReason.WRONG_PROVIDER,
@@ -1935,6 +1943,16 @@ class ProviderOperationRecoveryOwner:
                             reconnect_cleanup_failure = stream_failure
                     else:
                         raise
+                elif is_cleanup_only_provider_stream_error(stream_failure):
+                    stream_cleanup_failed = True
+                    logger.warning(
+                        "Provider operation recovery stream cleanup failed after model completion: "
+                        "session_id=%s operation_id=%s provider=%s error_type=%s",
+                        session.id,
+                        operation.state.operation_id,
+                        registered_provider.name,
+                        "ProviderStreamCleanupError",
+                    )
                 else:
                     retain_post_completion_failure(stream_failure)
             if reconnect_unavailable is not None and completed_event is None:
@@ -2294,6 +2312,10 @@ class ProviderOperationRecoveryOwner:
                 transcript_cursor=stage.source_transcript_cursor,
             )
         )
+        if stream_cleanup_failed:
+            publication_event = _model_completion_event_with_stream_cleanup_failed(
+                publication_event
+            )
         if stage.reservation_ids:
             if recovery_context is None:
                 raise ProviderOperationEvidenceError(

@@ -4061,10 +4061,7 @@ def test_cayu_app_preserves_chat_http_completion_before_response_cleanup_failure
     assert body.close_started.is_set()
     assert body.close_finalized.is_set()
     assert EventType.MODEL_RETRY not in {event.type for event in events}
-    model_errors = [event for event in events if event.type == EventType.MODEL_ERROR]
-    assert len(model_errors) == 1
-    assert model_errors[0].payload["retry_suppression"] == "completion_observed"
-    assert model_errors[0].payload["retry_disposition"] == "suppressed"
+    assert EventType.MODEL_ERROR not in {event.type for event in events}
     model_completions = [
         event for event in durable_events if event.type == EventType.MODEL_COMPLETED
     ]
@@ -4078,9 +4075,11 @@ def test_cayu_app_preserves_chat_http_completion_before_response_cleanup_failure
     assert completion.payload["usage_metrics"]["input_tokens"] == 2
     assert completion.payload["usage_metrics"]["output_tokens"] == 1
     assert completion.payload["usage_metrics"]["total_tokens"] == 3
-    assert completion.payload["step_classification"]["type"] == "failed"
-    assert events[-1].type == EventType.SESSION_FAILED
-    assert [message.role for message in transcript] == ["user"]
+    assert completion.payload["step_classification"]["type"] == "final"
+    assert completion.payload["stream_cleanup_failed"] is True
+    assert events[-1].type == EventType.SESSION_COMPLETED
+    assert [message.role for message in transcript] == ["user", "assistant"]
+    assert transcript[-1].content[0].text == "ok"
 
 
 @pytest.mark.anyio

@@ -95,6 +95,7 @@ RUN_ONLY = frozenset(
         "step",
         "step_classification",
         "stop_sequence",
+        "stream_cleanup_failed",
         "tool_round_id",
         "transcript_cursor",
     ]

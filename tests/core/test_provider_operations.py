@@ -268,8 +268,29 @@ class _InvalidStartConnectionAdapter(_ReconnectableAdapter):
 
 
 class _TerminalBlockingStartEvents:
-    def __init__(self, *, close_error: BaseException | None = None) -> None:
-        self._yielded = False
+    def __init__(
+        self,
+        *,
+        close_error: BaseException | None = None,
+        text: str | None = None,
+    ) -> None:
+        self._events: list[ModelStreamEvent] = []
+        cursor = 1
+        if text is not None:
+            self._events.append(
+                ModelStreamEvent.text_delta(text, recovery_metadata={"cursor": cursor})
+            )
+            cursor += 1
+        self._events.append(
+            ModelStreamEvent.completed(
+                {
+                    "finish_reason": "stop",
+                    "usage": {"input_tokens": 3, "output_tokens": 2},
+                },
+                recovery_metadata={"cursor": cursor},
+            )
+        )
+        self._index = 0
         self._close_error = close_error
         self.closed = False
 
@@ -277,15 +298,10 @@ class _TerminalBlockingStartEvents:
         return self
 
     async def __anext__(self) -> ModelStreamEvent:
-        if not self._yielded:
-            self._yielded = True
-            return ModelStreamEvent.completed(
-                {
-                    "finish_reason": "stop",
-                    "usage": {"input_tokens": 3, "output_tokens": 2},
-                },
-                recovery_metadata={"cursor": 1},
-            )
+        if self._index < len(self._events):
+            event = self._events[self._index]
+            self._index += 1
+            return event
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
@@ -296,9 +312,14 @@ class _TerminalBlockingStartEvents:
 
 
 class _TerminalBlockingStartAdapter(_ReconnectableAdapter):
-    def __init__(self, *, close_error: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        close_error: BaseException | None = None,
+        text: str | None = None,
+    ) -> None:
         super().__init__()
-        self.events = _TerminalBlockingStartEvents(close_error=close_error)
+        self.events = _TerminalBlockingStartEvents(close_error=close_error, text=text)
 
     async def start(self, request: ProviderOperationStartRequest) -> ProviderOperationConnection:
         self.start_calls += 1
@@ -1119,10 +1140,13 @@ def test_background_completion_closes_blocked_tail_before_publication() -> None:
     asyncio.run(scenario())
 
 
-def test_background_cleanup_failure_preserves_non_turn_completion_and_usage() -> None:
+def test_background_cleanup_failure_preserves_turn_completion_and_usage() -> None:
     async def scenario() -> None:
         provider = _ReconnectableProvider(background=True)
-        adapter = _TerminalBlockingStartAdapter(close_error=RuntimeError("provider close failed"))
+        adapter = _TerminalBlockingStartAdapter(
+            close_error=RuntimeError("provider close failed"),
+            text="paid answer",
+        )
         provider.adapter = adapter
         app = CayuApp(
             enable_logging=False,
@@ -1143,13 +1167,16 @@ def test_background_cleanup_failure_preserves_non_turn_completion_and_usage() ->
         assert adapter.start_calls == 1
         assert adapter.events.closed is True
         assert EventType.MODEL_RETRY not in {event.type for event in events}
+        assert EventType.MODEL_ERROR not in {event.type for event in events}
+        assert events[-1].type is EventType.SESSION_COMPLETED
         completed = [event for event in events if event.type is EventType.MODEL_COMPLETED]
         assert len(completed) == 1
         assert completed[0].payload["usage_metrics"]["total_tokens"] == 5
-        assert completed[0].payload["step_classification"]["type"] == "failed"
+        assert completed[0].payload["step_classification"]["type"] == "final"
+        assert completed[0].payload["stream_cleanup_failed"] is True
         transcript = await app.session_store.load_transcript("background_terminal_cleanup_failure")
-        assert len(transcript) == 1
-        assert transcript[0].role.value == "user"
+        assert [message.role.value for message in transcript] == ["user", "assistant"]
+        assert transcript[-1].content[0].text == "paid answer"
 
     asyncio.run(scenario())
 

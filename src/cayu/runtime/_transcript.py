@@ -330,6 +330,7 @@ def model_completed_event_payload(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Model completed payload must be an object.")
     strip_runtime_owned_execution_identity(copied)
     copied.pop("provider_state", None)
+    copied.pop("stream_cleanup_failed", None)
     strip_provider_billing_identity(copied)
     return copied
 

@@ -1538,6 +1538,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "step_classification",
         "stop_reason",
         "stop_sequence",
+        "stream_cleanup_failed",
         "tool_round_id",
         "transcript_cursor",
         "usage",

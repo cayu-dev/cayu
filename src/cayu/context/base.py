@@ -8243,6 +8243,7 @@ def _provider_completed_metadata(
         raise ValueError("Provider completed payload must be an object.")
     strip_runtime_owned_execution_identity(copied)
     copied.pop("provider_state", None)
+    copied.pop("stream_cleanup_failed", None)
     strip_provider_billing_identity(copied)
     normalization_failed = copied.pop("usage_normalization_failed", None)
     copied.pop("usage_unavailable_reason", None)
@@ -8272,6 +8273,7 @@ def _compaction_model_completed_payload(
     """
 
     payload = copy_json_value(completed_payload, "completed")
+    payload.pop("stream_cleanup_failed", None)
     # The compaction call's sent controls are on its own model.started record;
     # readers compare the validated echo against them.
     apply_echoed_request_controls(payload, request_controls=None)

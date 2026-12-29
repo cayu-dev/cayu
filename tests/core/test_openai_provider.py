@@ -9142,7 +9142,6 @@ def test_cayu_app_preserves_completion_when_tail_or_cleanup_fails(
     assert transport.source.closed
     assert transport.source.tail_reads == (0 if failure_kind == "cleanup" else 1)
     assert EventType.MODEL_RETRY not in {event.type for event in events}
-    assert sum(event.type is EventType.MODEL_ERROR for event in events) == 1
     model_completions = [
         event for event in durable_events if event.type == EventType.MODEL_COMPLETED
     ]
@@ -9155,9 +9154,18 @@ def test_cayu_app_preserves_completion_when_tail_or_cleanup_fails(
     assert completion.payload["usage_metrics"]["input_tokens"] == 2
     assert completion.payload["usage_metrics"]["output_tokens"] == 1
     assert completion.payload["usage_metrics"]["total_tokens"] == 3
-    assert completion.payload["step_classification"]["type"] == "failed"
-    assert events[-1].type == EventType.SESSION_FAILED
-    assert [message.role for message in transcript] == ["user"]
+    if failure_kind == "cleanup":
+        assert EventType.MODEL_ERROR not in {event.type for event in events}
+        assert completion.payload["stream_cleanup_failed"] is True
+        assert completion.payload["step_classification"]["type"] == "final"
+        assert events[-1].type == EventType.SESSION_COMPLETED
+        assert [message.role for message in transcript] == ["user", "assistant"]
+        assert transcript[-1].content[0].text == "ok"
+    else:
+        assert sum(event.type is EventType.MODEL_ERROR for event in events) == 1
+        assert completion.payload["step_classification"]["type"] == "failed"
+        assert events[-1].type == EventType.SESSION_FAILED
+        assert [message.role for message in transcript] == ["user"]
 
 
 @pytest.mark.anyio

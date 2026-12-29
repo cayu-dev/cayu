@@ -44,9 +44,12 @@ from cayu.messages import (
 from cayu.providers._api_error_diagnostics import transport_fields
 from cayu.providers._config import positive_finite_seconds
 from cayu.providers._credential_boundary import (
+    ProviderStreamCleanupError,
     aclosing_provider_stream,
     detach_provider_call_traceback,
     detach_provider_stream_traceback,
+    is_cleanup_only_provider_stream_error,
+    preserve_cleanup_only_provider_stream_error,
 )
 from cayu.providers._http import (
     credential_safe_post_completion_failure,
@@ -175,6 +178,7 @@ _SAFE_BEDROCK_STRUCTURED_FIELDS = frozenset(
         "ConnectTimeoutError",
         "ConnectionClosedError",
         "EndpointConnectionError",
+        "ProviderStreamCleanupError",
         "ProxyConnectionError",
         "ReadTimeoutError",
         "ResponseStreamingError",
@@ -969,6 +973,17 @@ def _credential_safe_bedrock_error(
         "request_id": None,
         "response_body": None,
     }
+    if isinstance(error, ProviderStreamCleanupError):
+        safe = ProviderStreamCleanupError(
+            "Provider stream cleanup failed."
+            if is_cleanup_only_provider_stream_error(error)
+            else "Provider stream cleanup failed after a provider operation failure.",
+            provider="bedrock",
+            **common,
+            retryable=False,
+            retry_after_s=source.retry_after_s if source is not None else None,
+        )
+        return preserve_cleanup_only_provider_stream_error(error, safe)
     if isinstance(error, ModelContextOverflowError):
         return BedrockContextOverflowError(
             "Bedrock model context window exceeded",

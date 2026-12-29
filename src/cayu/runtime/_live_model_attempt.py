@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import replace
@@ -52,6 +53,7 @@ from cayu.providers._credential_boundary import (
     aclosing_provider_stream,
     credential_safe_provider_cancellation,
     detach_credential_safe_provider_cancellation,
+    is_cleanup_only_provider_stream_error,
     provider_cancellation_admission_deadline,
     provider_cancellation_failures,
     stream_cleanup_cancelled_after_provider_failure,
@@ -101,6 +103,7 @@ from cayu.runtime._model_completion_delivery import (
     _combine_authoritative_model_failure,
     _combine_post_completion_failures,
     _durable_assistant_step_result,
+    _model_completion_event_with_stream_cleanup_failed,
     _non_turn_model_completion_event,
     _publish_model_completion,
     _take_model_completion_cancellation,
@@ -167,6 +170,8 @@ from cayu.sessions.store import SessionStore
 from cayu.tools.exposure import ResolvedToolExposure, resolved_tool_exposure_authority
 from cayu.tools.gateway import TargetedToolGatewayProjection
 from cayu.vaults.redaction import SecretRedactor
+
+logger = logging.getLogger(__name__)
 
 
 def _provider_failure_proves_no_model_effect(failure: BaseException) -> bool:
@@ -631,6 +636,20 @@ class LiveModelAttempt:
         provider_control_error_emitted = False
         provider_effect_observed = False
         post_completion_failure: BaseException | None = None
+        stream_cleanup_failed = False
+
+        def record_post_completion_stream_cleanup_failure() -> None:
+            nonlocal stream_cleanup_failed
+            stream_cleanup_failed = True
+            logger.warning(
+                "Provider stream cleanup failed after model completion: "
+                "session_id=%s provider=%s model_step_id=%s model_attempt_id=%s error_type=%s",
+                session.id,
+                registered_provider.name,
+                model_attempt_identity.model_step_id,
+                model_attempt_identity.model_attempt_id,
+                "ProviderStreamCleanupError",
+            )
 
         error_recorded = False
 
@@ -1836,10 +1855,21 @@ class LiveModelAttempt:
                     exc,
                     message="Model stream deadline and diagnostic publication both failed.",
                 ) from None
+            cleanup_only_post_completion = (
+                model_completion_publisher is not None
+                and model_completed
+                and is_cleanup_only_provider_stream_error(exc)
+            )
+            if cleanup_only_post_completion:
+                record_post_completion_stream_cleanup_failure()
             provider_failure = None
-            durable_error = extract_durable_value_error(exc)
+            durable_error = (
+                None if cleanup_only_post_completion else extract_durable_value_error(exc)
+            )
             invalid_provider_error = False
-            if isinstance(exc, ModelProviderError) or durable_error is None:
+            if not cleanup_only_post_completion and (
+                isinstance(exc, ModelProviderError) or durable_error is None
+            ):
                 try:
                     provider_failure = copy_provider_exception_control(exc)
                 except DurableValueError as portability_error:
@@ -1987,7 +2017,9 @@ class LiveModelAttempt:
                         ),
                         None,
                     )
-            else:  # pragma: no cover - every Exception has a control or durable failure
+            elif (
+                not cleanup_only_post_completion
+            ):  # pragma: no cover - every Exception has a control or durable failure
                 raise RuntimeError("Provider exception handling lost its failure state.") from None
         except BaseException as exc:
             if model_completion_publisher is None or not model_completed:
@@ -2010,53 +2042,66 @@ class LiveModelAttempt:
                             provider_events,
                         ).aclose()
                     else:
-                        async with aclosing_provider_stream(provider_events):
+                        async with aclosing_provider_stream(
+                            provider_events,
+                            cancellation_baseline=provider_cancellation_baseline,
+                        ):
                             pass
                 except BaseException as cleanup_failure:
-                    if isinstance(cleanup_failure, asyncio.CancelledError) and (
+                    if (
+                        model_completion_publisher is not None
+                        and model_completed
+                        and active_failure is None
+                        and is_cleanup_only_provider_stream_error(cleanup_failure)
+                    ):
+                        record_post_completion_stream_cleanup_failure()
+                    elif isinstance(cleanup_failure, asyncio.CancelledError) and (
                         model_completion_publisher is None or not model_completed
                     ):
                         raise
-                    primary_failure = (
-                        post_completion_failure
-                        or provider_control_failure
-                        or durable_stream_failure
-                        or active_failure
-                    )
-                    if primary_failure is None or primary_failure is cleanup_failure:
-                        combined_failure = cleanup_failure
-                    elif isinstance(primary_failure, asyncio.CancelledError) and isinstance(
-                        cleanup_failure, asyncio.CancelledError
-                    ):
-                        # Keep cancellation pending through bounded provider
-                        # cleanup, then retain one caller cancellation carrying
-                        # the authenticated diagnostics from both owners.
-                        combined_failure = credential_safe_provider_cancellation(
-                            "Provider operation cancelled",
-                            preserve_empty_artifacts=False,
-                            stream_cleanup_cancelled_after_failure=(
-                                stream_cleanup_cancelled_after_provider_failure(primary_failure)
-                                or stream_cleanup_cancelled_after_provider_failure(cleanup_failure)
-                            ),
-                            native_admission_deadline=(
-                                provider_cancellation_admission_deadline(primary_failure)
-                                or provider_cancellation_admission_deadline(cleanup_failure)
-                            ),
-                            provider_cancellation_failures=_merge_provider_cancellation_failures(
-                                provider_cancellation_failures(primary_failure),
-                                provider_cancellation_failures(cleanup_failure),
-                            ),
-                        )
                     else:
-                        combined_failure = _combine_post_completion_failures(
-                            primary_failure, cleanup_failure
+                        primary_failure = (
+                            post_completion_failure
+                            or provider_control_failure
+                            or durable_stream_failure
+                            or active_failure
                         )
-                    if background_dispatch_invoked and model_completed:
-                        post_completion_failure = combined_failure
-                    elif model_completion_publisher is None or not model_completed:
-                        raise combined_failure from None
-                    else:
-                        post_completion_failure = combined_failure
+                        if primary_failure is None or primary_failure is cleanup_failure:
+                            combined_failure = cleanup_failure
+                        elif isinstance(primary_failure, asyncio.CancelledError) and isinstance(
+                            cleanup_failure, asyncio.CancelledError
+                        ):
+                            # Keep cancellation pending through bounded provider
+                            # cleanup, then retain one caller cancellation carrying
+                            # the authenticated diagnostics from both owners.
+                            combined_failure = credential_safe_provider_cancellation(
+                                "Provider operation cancelled",
+                                preserve_empty_artifacts=False,
+                                stream_cleanup_cancelled_after_failure=(
+                                    stream_cleanup_cancelled_after_provider_failure(primary_failure)
+                                    or stream_cleanup_cancelled_after_provider_failure(
+                                        cleanup_failure
+                                    )
+                                ),
+                                native_admission_deadline=(
+                                    provider_cancellation_admission_deadline(primary_failure)
+                                    or provider_cancellation_admission_deadline(cleanup_failure)
+                                ),
+                                provider_cancellation_failures=_merge_provider_cancellation_failures(
+                                    provider_cancellation_failures(primary_failure),
+                                    provider_cancellation_failures(cleanup_failure),
+                                ),
+                            )
+                        else:
+                            combined_failure = _combine_post_completion_failures(
+                                primary_failure, cleanup_failure
+                            )
+                        if background_dispatch_invoked and model_completed:
+                            post_completion_failure = combined_failure
+                        elif model_completion_publisher is None or not model_completed:
+                            raise combined_failure from None
+                        else:
+                            post_completion_failure = combined_failure
 
         if (
             not model_completed
@@ -2228,6 +2273,10 @@ class LiveModelAttempt:
                     transcript_cursor=completion_dispatch.stage.source_transcript_cursor,
                 )
             )
+            if stream_cleanup_failed:
+                publication_event = _model_completion_event_with_stream_cleanup_failed(
+                    publication_event
+                )
             publication_event = await record_model_completion(publication_event)
             publication_request = ModelCompletionPublicationRequest(
                 dispatch=completion_dispatch,
