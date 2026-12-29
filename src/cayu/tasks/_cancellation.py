@@ -134,7 +134,7 @@ def _task_cancellation_requested_task(
             raise TaskTerminalizationConflict(
                 "Task cancellation request conflicts with its event identity."
             )
-        return _explicit_cancellation_kept(task, payload, error)
+        return _explicit_cancellation_kept(task, payload, error, updated_at)
     cancellation_error = (
         {"code": TaskStatus.CANCELLED.value}
         if error is None
@@ -580,7 +580,7 @@ def _reconciled_task_cancellation(
 
 
 def _explicit_cancellation_kept(
-    task: Task, payload: dict[str, Any], error: dict[str, Any] | None
+    task: Task, payload: dict[str, Any], error: dict[str, Any] | None, updated_at: datetime
 ) -> Task:
     """Keep an explicit cancellation that arrives after a worker-loss fence.
 
@@ -602,7 +602,10 @@ def _explicit_cancellation_kept(
     ):
         return task.model_copy(deep=True)
     return task.model_copy(
-        update={"status_payload": {**payload, "error": requested}},
+        update={
+            "status_payload": {**payload, "error": requested},
+            "updated_at": normalize_utc_datetime(updated_at, "updated_at"),
+        },
         deep=True,
     )
 
@@ -631,7 +634,7 @@ def _task_retry_cancellation_requested_task(
             "error",
             "event",
         }:
-            return _explicit_cancellation_kept(task, payload, error)
+            return _explicit_cancellation_kept(task, payload, error, updated_at)
         # Cayu 0.3.0 persisted the same fenced cancellation intent before the
         # bounded cancellation event was added. Replaying that exact request is
         # the only supported upgrade path: preserve its original occurrence

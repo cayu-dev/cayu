@@ -2155,7 +2155,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 raise TaskScheduleConflict("Schedule operation identity has different content.")
             return retained
         prior = await self._load_task_locked(cur, request.task_id)
-        state = require_schedule_mutation(prior, request.expected_revision)
+        state = require_schedule_mutation(prior, request.expected_revision, cancel=True)
         updated = await self._finish_task_in_transaction(
             cur, prior.id, TaskStatus.CANCELLED, result=None, error=error
         )

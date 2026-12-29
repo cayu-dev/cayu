@@ -94,13 +94,22 @@ def schedule_revision_after(state: TaskScheduleState) -> int:
     return state.revision + 1
 
 
-def require_schedule_mutation(task: Task, expected_revision: int) -> TaskScheduleState:
+def require_schedule_mutation(
+    task: Task, expected_revision: int, *, cancel: bool = False
+) -> TaskScheduleState:
+    from cayu.tasks._cancellation import _accepts_cancellation_request
+
     state = require_schedule(task)
     if state.revision != expected_revision:
         raise TaskScheduleConflict("Task schedule revision changed.")
     if task.status in {"completed", "failed", "cancelled", "dependency_skipped"}:
         raise TaskScheduleConflict("Terminal task schedules cannot be changed.")
-    if _task_cancellation_requested(task) or _task_retry_cancellation_requested(task):
+    # A cancellation can replace a fence from worker loss. Rescheduling
+    # must still refuse the same fence, as well as any explicit stop.
+    if _task_retry_cancellation_requested(task) or (
+        _task_cancellation_requested(task)
+        and not (cancel and _accepts_cancellation_request(task, by_worker=False))
+    ):
         raise TaskScheduleConflict("Task schedule cancellation is already settling.")
     schedule_revision_after(state)
     return state
@@ -193,6 +202,9 @@ def schedule_transition_events(
     state = require_schedule(current)
     previous_state = None if prior is None else require_schedule(prior)
     assert current.available_at is not None
+    cancellation = _task_cancellation_requested(current) or _task_retry_cancellation_requested(
+        current
+    )
     kinds: list[TaskScheduleEventType] = []
     if prior is None or previous_state is None:
         kinds.append(TaskScheduleEventType.SCHEDULED)
@@ -201,6 +213,7 @@ def schedule_transition_events(
         or previous_state.policy != state.policy
         or (
             previous_state.revision != state.revision
+            and not cancellation
             and prior.status == current.status
             and prior.status_reason == current.status_reason
             and previous_state.admitted_at == state.admitted_at
@@ -219,8 +232,8 @@ def schedule_transition_events(
             else TaskScheduleEventType.ELIGIBLE
         )
     # Only a claimed or running task carries the fence; a hold may use the same text.
-    if (_task_cancellation_requested(current) or _task_retry_cancellation_requested(current)) and (
-        prior is None or prior.status_reason != current.status_reason
+    if cancellation and (
+        prior is None or prior.status_reason != current.status_reason or operation_id is not None
     ):
         kinds.append(TaskScheduleEventType.CANCELLATION_REQUESTED)
     # Worker dispatch and later session attachment share one execution start.

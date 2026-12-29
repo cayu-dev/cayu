@@ -708,10 +708,9 @@ Restarts after worker loss are capped: two by default, set with
 next loss cancels the task as before, with evidence id
 `restart-limit-reached:<cap>:lease-expired-at:...`, so a handler that crashes
 its worker every time doesn't loop forever. Requeues after a quiescent shutdown
-(below) don't count toward the cap. A task whose cancellation someone asked
-for (`cancel_task`) before its worker was lost is
-cancelled, not restarted, and so is one without a managed schedule that is cancelled with
-`cancel_task` after the loss, before it was restarted. Tasks that aren't restartable, and session-attached
+(below) don't count toward the cap. A cancellation also holds if the worker was lost and the task has yet to restart.
+Use `cancel_scheduled_task` with the current schedule revision for a managed schedule
+and `cancel_task` otherwise. Recovery settles the task as cancelled. Tasks that aren't restartable, and session-attached
 and retry-series tasks, are settled as they are without the option;
 `abandoned_task_settlement(task)` says why.
 

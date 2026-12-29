@@ -830,3 +830,79 @@ def test_the_single_worker_monitor_reports_a_task_cancelled_at_its_cap() -> None
         assert heard == ["capped"]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_cancel_scheduled_task_between_worker_loss_and_restart(backend, tmp_path, request):
+    from cayu.tasks.scheduling import (
+        TaskScheduleCancelRequest,
+        TaskScheduleConflict,
+        TaskSchedulePolicy,
+    )
+
+    async def scenario():
+        clock = _Clock()
+        if backend == "postgres":
+            from cayu.storage.tasks_postgres import PostgresTaskStore
+
+            store = PostgresTaskStore(
+                request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
+            )
+        else:
+            store = _store(backend, tmp_path, clock)
+        try:
+            key = "scheduled-loss"
+            await store.create_task(
+                TaskCreate(
+                    task_id=key,
+                    type="scan",
+                    restartable=True,
+                    available_at=clock(),
+                    schedule_policy=TaskSchedulePolicy(),
+                )
+            )
+            if backend == "postgres":
+                claimed = await store.claim_task(
+                    "worker-a", TaskQuery(type="scan"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+                )
+                await store.mark_claimed_task_execution_started(
+                    key, "worker-a", claimed.lease_expires_at
+                )
+                await expire_lost_worker_lease(store, key)
+                await store.reclaim_expired(query=TaskQuery(type="scan"))
+                fenced = await store.load_task(key)
+            else:
+                fenced = await _lose_worker(store, clock, key, "worker-a")
+            assert fenced.status_reason == "cancellation_requested"
+            cancel = TaskScheduleCancelRequest(
+                task_id=key, expected_revision=fenced.schedule.revision, operation_id="stop"
+            )
+            clock.value += timedelta(seconds=5)
+            with pytest.raises(TaskScheduleConflict, match="revision changed"):
+                await store.cancel_scheduled_task(
+                    cancel.model_copy(update={"expected_revision": cancel.expected_revision + 1})
+                )
+            receipt = await store.cancel_scheduled_task(cancel)
+            history = await store.list_task_schedule_events(key)
+            [stop] = [event for event in history if event.operation_id == "stop"]
+            assert stop.type == receipt.type
+            assert stop.occurred_at == receipt.committed_at > fenced.updated_at
+            assert await store.cancel_scheduled_task(cancel) == receipt
+            updated = await store.load_task(key)
+            assert updated.schedule.revision == fenced.schedule.revision + 1
+            with pytest.raises(TaskScheduleConflict, match="already settling"):
+                await store.cancel_scheduled_task(
+                    cancel.model_copy(
+                        update={
+                            "operation_id": "stop-again",
+                            "expected_revision": updated.schedule.revision,
+                        }
+                    )
+                )
+            [settled] = await reconcile_abandoned_tasks(store, **SETTLE)
+            assert settled.status is TaskStatus.CANCELLED and settled.restart_count == 0
+            assert settled.error == {"code": "cancelled"}
+        finally:
+            await _close(store)
+
+    asyncio.run(scenario())

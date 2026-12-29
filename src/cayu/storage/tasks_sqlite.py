@@ -4496,7 +4496,7 @@ class SQLiteTaskStore(TaskStore):
                 raise TaskScheduleConflict("Schedule operation identity has different content.")
             return retained
         prior = self._require_task_unlocked(request.task_id)
-        state = require_schedule_mutation(prior, request.expected_revision)
+        state = require_schedule_mutation(prior, request.expected_revision, cancel=True)
         updated = self._finish_task_in_transaction_unlocked(
             prior.id, TaskStatus.CANCELLED, result=None, error=error
         )

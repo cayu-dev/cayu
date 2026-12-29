@@ -2607,7 +2607,7 @@ class InMemoryTaskStore(TaskStore):
                 raise TaskScheduleConflict("Schedule operation identity has different content.")
             return retained.model_copy(deep=True)
         current = self._require_task(request.task_id)
-        state = require_schedule_mutation(current, request.expected_revision)
+        state = require_schedule_mutation(current, request.expected_revision, cancel=True)
         now = self._ownership_clock()
         updated, retry_settlement = self._prepare_finished_task(
             current.id,

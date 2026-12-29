@@ -112,7 +112,7 @@ def deferred_recovery(
         )
     if pending:
         assert task.status_payload is not None
-        return _explicit_cancellation_kept(task, task.status_payload, error)
+        return _explicit_cancellation_kept(task, task.status_payload, error, now)
     return _expired_dispatched_task_cancellation(task, updated_at=now, error=error)
 
 
