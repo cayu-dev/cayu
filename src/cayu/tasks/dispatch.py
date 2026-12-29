@@ -2617,7 +2617,23 @@ class TaskStoreDispatcher(Dispatcher):
         ``reclaimed``.
         """
         if settlement is None:
-            settlement = await runtime._queued_dispatch_settlement_state(envelope)
+            # The owned stream returned normally. A failed evidence read
+            # leaves no running handler, but proves no terminal outcome.
+            # A fresh claim will inspect the same operation before dispatch.
+            try:
+                settlement = await runtime._queued_dispatch_settlement_state(envelope)
+            except TaskClaimLost:
+                raise
+            except Exception as failure:
+                await self._release_drained_dispatch_claim(
+                    task=task,
+                    worker_id=worker_id,
+                    lease_authority=lease_authority,
+                    failure=failure,
+                    release_failure_message="Dispatch evidence read and claim release both failed.",
+                    held=self._held.of(runtime),
+                )
+                raise
         if type(settlement) is not _QueuedDispatchSettlement:
             raise TypeError("Queued dispatch settlement returned an invalid record.")
         settlement_state = settlement.state
