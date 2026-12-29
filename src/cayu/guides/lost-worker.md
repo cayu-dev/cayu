@@ -386,23 +386,38 @@ from cayu import Message, RunRequest
 from cayu.context import StructuredOutputSpec
 from cayu.sessions import run_once
 
-VERIFICATION = StructuredOutputSpec(
-    name="verification",
-    json_schema={
-        "type": "object",
-        "properties": {"confirmed": {"type": "boolean"}},
-        "required": ["confirmed"],
-        "additionalProperties": False,
+VERDICT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["confirmed", "rejected"]},
+        "quote": {"type": "string", "minLength": 1},
     },
-)
+    "required": ["verdict", "quote"],
+    "additionalProperties": False,
+}
 
 
-async def verify(app, task, finding_id):
+def quote_in_source(output, context):
+    if output["quote"] not in context.argument["source"]:
+        return "Quote must appear verbatim in the source."
+    return None
+
+
+def register_judge_check(app):
+    app.register_structured_output_check("quote_in_source", quote_in_source, with_context=True)
+
+
+async def judge_finding(app, task, finding_id, source):
     request = RunRequest(
-        agent_name="verifier",
-        session_id=f"{task.id}-{finding_id}-verify",
-        messages=[Message.text("user", f"Verify finding {finding_id}.")],
-        structured_output=VERIFICATION,
+        agent_name="judge",
+        session_id=f"{task.id}-{finding_id}-judge",
+        messages=[Message.text("user", f"Judge finding {finding_id} against:\n{source}")],
+        structured_output=StructuredOutputSpec(
+            name="verdict",
+            json_schema=VERDICT_SCHEMA,
+            check="quote_in_source",
+            check_argument={"source": source},
+        ),
     )
     outcome = await run_once(app, request, attempts=3)  # A finished one: no model call.
     if not outcome.ok:
@@ -410,6 +425,12 @@ async def verify(app, task, finding_id):
         raise RuntimeError(f"{outcome.session_id} ended {outcome.status}: {outcome.error}")
     return outcome
 ```
+
+The registered check enforces rules a JSON Schema can't express, such as a quote
+that must occur verbatim in the source passed through `check_argument`. Checks
+require the default `tool` strategy and must be registered in every process that
+runs, resumes or recovers the session; see
+`cayu guide structured-output#add-a-check-a-schema-cant-express`.
 
 When no session has that id, `run_once` runs it. When a finished session has it,
 `run_once` returns that session's `RunOutcome` from the store (status, final
@@ -498,6 +519,44 @@ For an agent that uses the model provider's hosted web search, the transcript of
 `outcome.session_id` keeps the search calls, sources and citations too, so a
 rerun reads them back without searching again; see
 `cayu guide providers#search-the-web-with-the-providers-own-tool`.
+
+### Read the answer again later
+
+`run_once` returns a finished session's outcome, but it needs the original
+request and starts a session when none exists, which a report or count must not
+do. Keep `outcome.session_id` when the judge finishes (with `attempts` it may
+not be the id you gave), then read the validated output back from the session
+store:
+
+```python
+from collections import Counter
+
+from cayu.sessions import RunOutcome
+
+
+async def stored_verdict(app, session_id):
+    outcome = RunOutcome.from_events(await app.session_store.load_events(session_id))
+    if not outcome.ok or outcome.structured_output is None:
+        return None  # Not completed, or its latest turn gave no validated output.
+    return outcome.structured_output.output
+
+
+async def count_verdicts(app, session_ids):
+    counts = Counter()
+    for session_id in session_ids:
+        verdict = await stored_verdict(app, session_id)
+        if verdict is not None:
+            counts[verdict["verdict"]] += 1
+    return dict(counts)
+```
+
+This calls no model and starts nothing. A session that is running, paused,
+failed or stopped gives `None` through `outcome.ok` (an output can be validated
+before a session completes, so check `outcome.ok` rather than reading
+`structured_output` alone). A session that was resumed gives the output of its
+latest turn, or `None` when that turn validated none. `load_events` raises
+`KeyError` for a deleted session, and one whose events were pruned gives `None`,
+so the answer lasts as long as the session and its events.
 
 ## Save other steps with `task_steps`
 
@@ -934,8 +993,10 @@ async def handle_task(app, task, worker_id):
     findings = await steps.run("rank", lambda: rank(checkout))
     proposed = []
     for finding in findings:
-        outcome = await verify(app, task, finding["id"])  # completed, via run_once
-        if outcome.structured_output.output["confirmed"]:
+        outcome = await judge_finding(
+            app, task, finding["id"], finding["source"]
+        )  # completed, via run_once
+        if outcome.structured_output.output["verdict"] == "confirmed":
             key = f"{task.id}:propose:{finding['id']}"
             proposed.append(
                 await steps.run(

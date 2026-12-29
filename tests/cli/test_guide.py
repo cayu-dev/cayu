@@ -4418,6 +4418,288 @@ def test_lost_worker_webhook_job_guide_example_handles_duplicates_loss_and_cance
     asyncio.run(case_cancel_during_first_post())
 
 
+def test_lost_worker_and_structured_output_guides_read_finished_verdicts_without_run_once(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from cayu import CayuApp, Message, ResumeRequest, run_to_completion
+    from cayu.evals import ScriptedModelProvider, scripted_structured_output
+    from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
+    from cayu.runtime.execution_profiles import (
+        ExecutionProfileAdoptionIntent,
+        ExecutionProfileAuthorityDecision,
+        ExecutionProfilePolicy,
+        ExecutionProfilePolicyAction,
+        ExecutionProfilePolicyRequest,
+        ExecutionProfilePolicyResult,
+    )
+    from cayu.storage import SQLiteSessionStore
+
+    assert main(["guide", "lost-worker#reuse-finished-sessions-with-runonce"]) == 0
+    run_once_section = capsys.readouterr().out
+    assert run_once_section.startswith("## Reuse finished sessions with `run_once`\n")
+    assert "check_argument" in run_once_section
+    assert "cayu guide structured-output#add-a-check-a-schema-cant-express" in run_once_section
+
+    assert main(["guide", "structured-output#add-a-check-a-schema-cant-express"]) == 0
+    assert capsys.readouterr().out.startswith("## Add a check a schema can't express\n")
+
+    assert main(["guide", "lost-worker#read-the-answer-again-later"]) == 0
+    read_again_section = capsys.readouterr().out
+    assert read_again_section.startswith("### Read the answer again later\n")
+    for expected in ("outcome.session_id", "outcome.ok", "KeyError", "pruned"):
+        assert expected in read_again_section, expected
+
+    run_once_snippets = re.findall(r"```python\n(.*?)```", run_once_section, re.DOTALL)
+    read_again_snippets = re.findall(r"```python\n(.*?)```", read_again_section, re.DOTALL)
+    assert len(run_once_snippets) == 2
+    assert len(read_again_snippets) == 1
+    assert run_once_snippets[1] == read_again_snippets[0]
+    assert all("run_tool_call_once" not in block for block in run_once_snippets)
+
+    assert main(["guide", "structured-output"]) == 0
+    structured_guide = capsys.readouterr().out
+    assert "cayu guide lost-worker#read-the-answer-again-later" in structured_guide
+    structured_snippets = re.findall(r"```python\n(.*?)```", structured_guide, re.DOTALL)
+    stored_verdict_snippet = structured_snippets[-1]
+    assert "async def stored_verdict(" in stored_verdict_snippet
+
+    namespace: dict[str, Any] = {}
+    for block in run_once_snippets:
+        exec(compile(block, "lost-worker-read-again", "exec"), namespace)
+    structured_namespace: dict[str, Any] = {}
+    exec(
+        compile(stored_verdict_snippet, "structured-output-stored-verdict", "exec"),
+        structured_namespace,
+    )
+
+    class RefusingProvider(ModelProvider):
+        name = "refusing"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream(self, request: ModelRequest):
+            self.calls += 1
+            raise AssertionError(f"provider must not be called: {request.model}")
+            yield  # pragma: no cover
+
+    running_entered = asyncio.Event()
+    release_running = asyncio.Event()
+
+    class JudgeProvider(ScriptedModelProvider):
+        def __init__(self, batches: list[list[ModelStreamEvent]]) -> None:
+            super().__init__(batches)
+            self._call_index = 0
+
+        async def stream(self, request: ModelRequest):
+            call_index = self._call_index
+            self._call_index += 1
+            if call_index == 0:
+                # Attempt 1 fails so run_once advances to ~attempt-2.
+                raise RuntimeError("transient outage on attempt 1")
+            if call_index == 8:
+                # Hold this judge run open so the reader sees a running session.
+                running_entered.set()
+                await release_running.wait()
+            async for event in super().stream(request):
+                yield event
+
+    db_path = tmp_path / "verdicts.db"
+    task = SimpleNamespace(id="task-1")
+    source_1 = "Refunds require manager sign-off within 14 days."
+    source_2 = "Draft notes are excluded from release checks."
+    source_3 = "Audit logs stay immutable after export."
+    source_resumed = "Stored verdict before a plain follow-up turn."
+    source_deleted = "Removed session after audit retention."
+    source_running = "In-flight session still waiting on the model."
+
+    async def scenario() -> None:
+        provider = JudgeProvider(
+            [
+                # call 1 (finding 1, attempt 2, step 1): quote check refuses fabricated quote.
+                list(
+                    scripted_structured_output(
+                        {"verdict": "confirmed", "quote": "not in the source"}
+                    )
+                ),
+                # call 2 (finding 1, attempt 2, step 2): repaired with verbatim quote.
+                list(
+                    scripted_structured_output(
+                        {"verdict": "confirmed", "quote": "manager sign-off within 14 days"}
+                    )
+                ),
+                # call 3 (finding 2): rejected with verbatim quote.
+                list(
+                    scripted_structured_output(
+                        {"verdict": "rejected", "quote": "excluded from release checks"}
+                    )
+                ),
+                # call 4 (finding 3): confirmed with verbatim quote.
+                list(
+                    scripted_structured_output(
+                        {"verdict": "confirmed", "quote": "immutable after export"}
+                    )
+                ),
+                # call 5 (finding resumed, turn 1): validated structured verdict.
+                list(
+                    scripted_structured_output({"verdict": "confirmed", "quote": "Stored verdict"})
+                ),
+                # call 6 (finding resumed, turn 2 without structured output): plain text only.
+                [
+                    ModelStreamEvent.text_delta("Plain follow-up note."),
+                    ModelStreamEvent.completed(),
+                ],
+                # call 7 (finding deleted): validated verdict, then deleted.
+                list(
+                    scripted_structured_output({"verdict": "rejected", "quote": "Removed session"})
+                ),
+                # call 8 (finding running): blocked until reader checks it.
+                list(
+                    scripted_structured_output(
+                        {"verdict": "confirmed", "quote": "In-flight session"}
+                    )
+                ),
+            ]
+        )
+
+        class AdoptExplicitRequests(ExecutionProfilePolicy):
+            @property
+            def identity(self) -> str:
+                return "tests:guide:adopt-explicit-requests:v1"
+
+            async def decide(
+                self, request: ExecutionProfilePolicyRequest
+            ) -> ExecutionProfilePolicyResult:
+                if request.intent is None:
+                    return ExecutionProfilePolicyResult(
+                        action=ExecutionProfilePolicyAction.REJECT,
+                        reason="Adoption requires an explicit intent.",
+                    )
+                return ExecutionProfilePolicyResult(
+                    action=ExecutionProfilePolicyAction.ADOPT,
+                    reason=request.intent.reason,
+                    authority_decision=(
+                        ExecutionProfileAuthorityDecision.AUTHORIZED
+                        if request.authority_review_required
+                        else ExecutionProfileAuthorityDecision.NOT_REQUIRED
+                    ),
+                )
+
+        writer_app = CayuApp(
+            session_store=SQLiteSessionStore(db_path),
+            execution_profile_policy=AdoptExplicitRequests(),
+            enable_logging=False,
+        )
+        writer_app.register_provider(provider, default=True)
+        writer_app.register_agent(AgentSpec(name="judge", model="scripted-model"))
+        namespace["register_judge_check"](writer_app)
+
+        reader_provider = RefusingProvider()
+        reader_app = CayuApp(session_store=SQLiteSessionStore(db_path), enable_logging=False)
+        reader_app.register_provider(reader_provider, default=True)
+        reader_app.register_agent(AgentSpec(name="judge", model="refused-model"))
+
+        running_task: asyncio.Task[Any] | None = None
+        try:
+            outcome_1 = await namespace["judge_finding"](writer_app, task, "f-1", source_1)
+            assert outcome_1.session_id == "task-1-f-1-judge~attempt-2"
+            assert outcome_1.structured_output is not None
+            assert outcome_1.structured_output.attempt == 2
+
+            outcome_2 = await namespace["judge_finding"](writer_app, task, "f-2", source_2)
+            outcome_3 = await namespace["judge_finding"](writer_app, task, "f-3", source_3)
+
+            resumed_initial = await namespace["judge_finding"](
+                writer_app, task, "f-resumed", source_resumed
+            )
+            resumed_plain = await run_to_completion(
+                writer_app,
+                ResumeRequest(
+                    session_id=resumed_initial.session_id,
+                    messages=[Message.text("user", "Add a plain follow-up note.")],
+                    structured_output=None,
+                    profile_adoption=ExecutionProfileAdoptionIntent(
+                        idempotency_key="drop-structured-output",
+                        reason="Allow a plain follow-up turn without structured output.",
+                        requested_by=ResolutionActor(
+                            subject="operator", source=ResolutionActorSource.REQUEST
+                        ),
+                    ),
+                ),
+            )
+            assert resumed_plain.ok
+            assert resumed_plain.structured_output is None
+
+            deleted_outcome = await namespace["judge_finding"](
+                writer_app, task, "f-deleted", source_deleted
+            )
+            await writer_app.delete_session(deleted_outcome.session_id)
+
+            running_task = asyncio.create_task(
+                namespace["judge_finding"](writer_app, task, "f-running", source_running)
+            )
+            await asyncio.wait_for(running_entered.wait(), timeout=10)
+            running_session_id = "task-1-f-running-judge"
+
+            # Failed attempt 1 gives None; attempt 2's session_id returns the validated verdict.
+            assert await namespace["stored_verdict"](reader_app, "task-1-f-1-judge") is None
+            expected_first = {
+                "verdict": "confirmed",
+                "quote": "manager sign-off within 14 days",
+            }
+            assert (
+                await namespace["stored_verdict"](reader_app, outcome_1.session_id)
+                == expected_first
+            )
+            assert (
+                await structured_namespace["stored_verdict"](reader_app, outcome_1.session_id)
+                == expected_first
+            )
+
+            # Resumed without structured output and still-running sessions both give None.
+            assert await namespace["stored_verdict"](reader_app, resumed_plain.session_id) is None
+            assert await namespace["stored_verdict"](reader_app, running_session_id) is None
+
+            # Counting verdicts over finished, resumed, running, and failed sessions skips Nones.
+            counts = await namespace["count_verdicts"](
+                reader_app,
+                [
+                    outcome_1.session_id,
+                    outcome_2.session_id,
+                    outcome_3.session_id,
+                    resumed_plain.session_id,
+                    running_session_id,
+                    "task-1-f-1-judge",
+                ],
+            )
+            assert counts == {"confirmed": 2, "rejected": 1}
+
+            # A deleted session raises KeyError from load_events.
+            with pytest.raises(KeyError):
+                await namespace["stored_verdict"](reader_app, deleted_outcome.session_id)
+
+            assert reader_provider.calls == 0
+
+            release_running.set()
+            running_done = await asyncio.wait_for(running_task, timeout=10)
+            running_task = None
+            assert await namespace["stored_verdict"](reader_app, running_done.session_id) == {
+                "verdict": "confirmed",
+                "quote": "In-flight session",
+            }
+            assert reader_provider.calls == 0
+        finally:
+            release_running.set()
+            if running_task is not None:
+                await asyncio.gather(running_task, return_exceptions=True)
+            await reader_app.aclose()
+            await writer_app.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_lost_worker_and_anatomy_guides_keep_step_claims_readable(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

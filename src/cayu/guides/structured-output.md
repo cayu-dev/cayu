@@ -142,3 +142,27 @@ gives it an argument is refused before the run starts.
 from its store, or from a Cayu Cloud Agent with `--application NAME`. It exits
 `3` when the latest interaction validated none and `4` while the session hasn't
 finished.
+
+To read a finished session's validated output from Python without calling a
+model or starting a session, load its events from `app.session_store`:
+
+```python
+from cayu.sessions import RunOutcome
+
+
+async def stored_verdict(app, session_id):
+    outcome = RunOutcome.from_events(await app.session_store.load_events(session_id))
+    if not outcome.ok or outcome.structured_output is None:
+        return None  # Not completed, or its latest turn gave no validated output.
+    # If the schema accepts JSON null, return outcome.structured_output
+    # instead to distinguish a validated null from missing output.
+    return outcome.structured_output.output
+```
+
+This calls no model and starts nothing. A session that is running, paused,
+failed or stopped gives `None` through `outcome.ok`. A session that was resumed
+gives the output of its latest turn, or `None` when that turn validated none.
+`load_events` raises `KeyError` for a deleted session, and one whose events were
+pruned gives `None`, so the answer lasts as long as the session and its events.
+See `cayu guide lost-worker#read-the-answer-again-later` for counting verdicts
+over finished sessions by id.
