@@ -2883,7 +2883,10 @@ class InMemoryTaskStore(TaskStore):
 
             if claim.purpose == "deletion":
                 require_graph_deletion_ready(self, claim.task_ids)
-            from cayu.tasks._session_retention_fence import require_current_retention_claim
+            from cayu.tasks._session_retention_fence import (
+                admit_retained_claim,
+                require_current_retention_claim,
+            )
 
             require_current_retention_claim(
                 claim, self._session_retention_epochs.get(claim.session_id)
@@ -2891,9 +2894,14 @@ class InMemoryTaskStore(TaskStore):
             existing = self._session_closure_claims.get(claim.session_id)
             if existing is not None:
                 existing = copy_task_session_closure_claim(existing)
-                if existing != claim:
-                    raise ValueError("Task closure claim conflicts with its retained authority.")
-                return existing
+                admitted = admit_retained_claim(
+                    existing, claim, plan_release=self.supports_session_retention_plan_release
+                )
+                if admitted != existing:
+                    self._session_closure_claims[claim.session_id] = admitted
+                return claim
+            if claim.additional_plan_ids:
+                raise ValueError("Cannot create a closure with multiple plans.")
             indexed = self._task_keys_by_session.get(claim.session_id, ())
             if len(indexed) != len(claim.task_ids) or {item[1] for item in indexed} != set(
                 claim.task_ids
@@ -2938,8 +2946,8 @@ class InMemoryTaskStore(TaskStore):
         release_plan_id: str | None = None,
     ) -> None:
         from cayu.tasks._session_retention_fence import (
+            remaining_retention_claim,
             require_retention_predecessor,
-            retention_claim_superseded,
             retention_epoch,
         )
 
@@ -2957,10 +2965,14 @@ class InMemoryTaskStore(TaskStore):
             floor_epoch = max(run_epoch, 0 if floor is None else floor[1])
             self._session_retention_epochs[session_id] = (session_instance_id, floor_epoch)
             claim = self._session_closure_claims.get(session_id)
-            if claim is not None and retention_claim_superseded(
-                claim, session_instance_id, run_epoch, release_plan_id=release_plan_id
-            ):
-                del self._session_closure_claims[session_id]
+            if claim is not None:
+                remaining = remaining_retention_claim(
+                    claim, session_instance_id, run_epoch, release_plan_id=release_plan_id
+                )
+                if remaining is None:
+                    del self._session_closure_claims[session_id]
+                else:
+                    self._session_closure_claims[session_id] = remaining
 
     async def load_session_closure_claim(self, session_id: str) -> TaskSessionClosureClaim | None:
         session_id = require_clean_nonblank(session_id, "session_id")

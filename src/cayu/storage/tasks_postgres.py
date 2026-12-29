@@ -2580,8 +2580,8 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         release_plan_id: str | None = None,
     ) -> None:
         from cayu.tasks._session_retention_fence import (
+            remaining_retention_claim,
             require_retention_predecessor,
-            retention_claim_superseded,
             retention_epoch,
         )
 
@@ -2623,16 +2623,26 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     (session_id,),
                 )
                 row = await cur.fetchone()
-                if row is not None and retention_claim_superseded(
-                    TaskSessionClosureClaim.model_validate(row[0]),
-                    session_instance_id,
-                    run_epoch,
-                    release_plan_id=release_plan_id,
-                ):
-                    await cur.execute(
-                        "DELETE FROM cayu_task_session_closure_claims WHERE session_id = %s",
-                        (session_id,),
+                if row is not None:
+                    retained = TaskSessionClosureClaim.model_validate(row[0])
+                    remaining = remaining_retention_claim(
+                        retained, session_instance_id, run_epoch, release_plan_id=release_plan_id
                     )
+                    if remaining is None:
+                        await cur.execute(
+                            "DELETE FROM cayu_task_session_closure_claims WHERE session_id = %s",
+                            (session_id,),
+                        )
+                    elif remaining != retained:
+                        await cur.execute(
+                            "UPDATE cayu_task_session_closure_claims "
+                            "SET plan_id = %s, claim_json = %s WHERE session_id = %s",
+                            (
+                                remaining.plan_id,
+                                Jsonb(remaining.model_dump(mode="json")),
+                                session_id,
+                            ),
+                        )
             await conn.commit()
 
     async def load_session_closure_claim(self, session_id: str) -> TaskSessionClosureClaim | None:
@@ -2675,7 +2685,10 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     ("cayu-task-session-closure:" + claim.session_id,),
                 )
-                from cayu.tasks._session_retention_fence import require_current_retention_claim
+                from cayu.tasks._session_retention_fence import (
+                    admit_retained_claim,
+                    require_current_retention_claim,
+                )
 
                 if claim.retention_run_epoch is not None:
                     floor = await self._current_retention_floor(cur, claim.session_id)
@@ -2688,11 +2701,26 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 row = await cur.fetchone()
                 if row is not None:
                     existing = TaskSessionClosureClaim.model_validate(row[1])
-                    if existing != claim or row[0] != claim.plan_id:
+                    if row[0] != existing.plan_id:
                         raise ValueError(
                             "Task closure claim conflicts with its retained authority."
                         )
+                    admitted = admit_retained_claim(
+                        existing, claim, plan_release=self.supports_session_retention_plan_release
+                    )
+                    if existing != admitted:
+                        await cur.execute(
+                            "UPDATE cayu_task_session_closure_claims "
+                            "SET plan_id = %s, claim_json = %s WHERE session_id = %s",
+                            (
+                                admitted.plan_id,
+                                Jsonb(admitted.model_dump(mode="json")),
+                                claim.session_id,
+                            ),
+                        )
                 else:
+                    if claim.additional_plan_ids:
+                        raise ValueError("Cannot create a closure with multiple plans.")
                     await cur.execute(
                         "SELECT id, status, worker_id, lease_expires_at FROM cayu_tasks "
                         "WHERE session_id = %s LIMIT %s",

@@ -7148,11 +7148,12 @@ class IncompleteSessionRecovery:
         """Freeze the session's task set, then fail it with its abandonment evidence."""
 
         from cayu.runtime._session_abandonment_fence import (
-            abandonment_task_plan_id,
             claim_abandonment_task_fence,
         )
         from cayu.sessions._abandonment_checkpoint import abandonment_checkpoint_publication
+        from cayu.tasks._session_retention_fence import new_abandonment_plan
 
+        plan_id = new_abandonment_plan(session.id)
         tasks = self._session_tasks.task_store
 
         async def release_uncommitted_abandonment() -> None:
@@ -7164,6 +7165,8 @@ class IncompleteSessionRecovery:
             # Release this plan's claim at the unchanged epoch, so a retry can claim
             # again. A store that can't release one plan fences the epoch instead.
             plan_release = tasks.supports_session_retention_plan_release
+            if not plan_release and not acquired:
+                return
             while True:
                 predecessor = await tasks.load_session_retention_epoch(session.id)
                 current, checkpoint = await load_runtime_session_checkpoint_snapshot(
@@ -7181,7 +7184,7 @@ class IncompleteSessionRecovery:
                             session.id,
                             session_instance_id=session.instance_id,
                             run_epoch=session.run_epoch,
-                            release_plan_id=abandonment_task_plan_id(session.id),
+                            release_plan_id=plan_id,
                             expected_session_instance_id=expected,
                         )
                     else:
@@ -7201,8 +7204,10 @@ class IncompleteSessionRecovery:
             checkpoint_transform = taken.of(checkpoint_transform)
         if store_time_checkpoint_transform is not None:
             store_time_checkpoint_transform = taken.of(store_time_checkpoint_transform)
+        acquired = False
         try:
-            await claim_abandonment_task_fence(tasks, session, task_id=task_id)
+            await claim_abandonment_task_fence(tasks, session, task_id=task_id, plan_id=plan_id)
+            acquired = True
             with abandonment_checkpoint_publication():
                 failed = await self._session_store.transition_status_and_checkpoint(
                     session.id,

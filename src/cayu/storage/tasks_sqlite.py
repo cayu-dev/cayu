@@ -4974,8 +4974,8 @@ class SQLiteTaskStore(TaskStore):
         release_plan_id: str | None = None,
     ) -> None:
         from cayu.tasks._session_retention_fence import (
+            remaining_retention_claim,
             require_retention_predecessor,
-            retention_claim_superseded,
             retention_epoch,
         )
 
@@ -5011,16 +5011,22 @@ class SQLiteTaskStore(TaskStore):
                     "SELECT claim_json FROM cayu_task_session_closure_claims WHERE session_id = ?",
                     (session_id,),
                 ).fetchone()
-                if row is not None and retention_claim_superseded(
-                    TaskSessionClosureClaim.model_validate_json(row[0]),
-                    session_instance_id,
-                    run_epoch,
-                    release_plan_id=release_plan_id,
-                ):
-                    self._connection.execute(
-                        "DELETE FROM cayu_task_session_closure_claims WHERE session_id = ?",
-                        (session_id,),
+                if row is not None:
+                    retained = TaskSessionClosureClaim.model_validate_json(row[0])
+                    remaining = remaining_retention_claim(
+                        retained, session_instance_id, run_epoch, release_plan_id=release_plan_id
                     )
+                    if remaining is None:
+                        self._connection.execute(
+                            "DELETE FROM cayu_task_session_closure_claims WHERE session_id = ?",
+                            (session_id,),
+                        )
+                    elif remaining != retained:
+                        self._connection.execute(
+                            "UPDATE cayu_task_session_closure_claims "
+                            "SET plan_id = ?, claim_json = ? WHERE session_id = ?",
+                            (remaining.plan_id, remaining.model_dump_json(), session_id),
+                        )
 
     async def load_session_closure_claim(self, session_id: str) -> TaskSessionClosureClaim | None:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -5047,7 +5053,10 @@ class SQLiteTaskStore(TaskStore):
 
                 if claim.purpose == "deletion":
                     require_deletion_ready(self, claim.task_ids)
-                from cayu.tasks._session_retention_fence import require_current_retention_claim
+                from cayu.tasks._session_retention_fence import (
+                    admit_retained_claim,
+                    require_current_retention_claim,
+                )
 
                 if claim.retention_run_epoch is not None:
                     floor = self._current_retention_floor_unlocked(claim.session_id)
@@ -5059,11 +5068,22 @@ class SQLiteTaskStore(TaskStore):
                 ).fetchone()
                 if row is not None:
                     existing = TaskSessionClosureClaim.model_validate_json(row["claim_json"])
-                    if existing != claim or row["plan_id"] != claim.plan_id:
+                    if row["plan_id"] != existing.plan_id:
                         raise ValueError(
                             "Task closure claim conflicts with its retained authority."
                         )
+                    admitted = admit_retained_claim(
+                        existing, claim, plan_release=self.supports_session_retention_plan_release
+                    )
+                    if existing != admitted:
+                        self._connection.execute(
+                            "UPDATE cayu_task_session_closure_claims "
+                            "SET plan_id = ?, claim_json = ? WHERE session_id = ?",
+                            (admitted.plan_id, admitted.model_dump_json(), claim.session_id),
+                        )
                 else:
+                    if claim.additional_plan_ids:
+                        raise ValueError("Cannot create a closure with multiple plans.")
                     rows = self._connection.execute(
                         "SELECT id, status, worker_id, lease_expires_at FROM cayu_tasks "
                         "WHERE session_id = ? LIMIT ?",

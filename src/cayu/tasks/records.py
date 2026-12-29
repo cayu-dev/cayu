@@ -890,6 +890,7 @@ class TaskSessionClosureClaim(BaseModel):
         strict=True, min_length=1, max_length=session_record_rules.MAX_SESSION_ID_BYTES
     )
     plan_id: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$")
+    additional_plan_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda ids: not ids)
     task_ids: tuple[str, ...]
     purpose: Literal["deletion", "retention"] = Field(
         default="deletion", exclude_if=lambda value: value == "deletion"
@@ -902,6 +903,16 @@ class TaskSessionClosureClaim(BaseModel):
 
     @model_validator(mode="after")
     def validate_retention_owner(self):
+        if self.additional_plan_ids and (
+            self.retention_instance_id is None
+            or self.plan_id in self.additional_plan_ids
+            or len(set(self.additional_plan_ids)) != len(self.additional_plan_ids)
+            or any(
+                len(plan) != 64 or set(plan) - set("0123456789abcdef")
+                for plan in self.additional_plan_ids
+            )
+        ):
+            raise ValueError("Invalid shared retention plans.")
         if (self.retention_instance_id is None) != (self.retention_run_epoch is None):
             raise ValueError("Retention authority requires both session instance and epoch.")
         if self.retention_instance_id is not None:
@@ -945,6 +956,7 @@ def copy_task_session_closure_claim(claim: TaskSessionClosureClaim) -> TaskSessi
     return TaskSessionClosureClaim(
         session_id=claim.session_id,
         plan_id=claim.plan_id,
+        additional_plan_ids=claim.additional_plan_ids,
         task_ids=claim.task_ids,
         purpose=claim.purpose,
         retention_instance_id=claim.retention_instance_id,

@@ -2,20 +2,14 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
-
 from cayu.sessions.records import Session, SessionStatusConflict
 from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import _TERMINAL_TASK_STATUSES, TaskSessionClosureClaim
 from cayu.tasks.store import TaskStore
 
 
-def abandonment_task_plan_id(session_id: str) -> str:
-    return sha256(f"cayu:session-abandonment:v1:{session_id}".encode()).hexdigest()
-
-
 async def claim_abandonment_task_fence(
-    store: TaskStore | None, session: Session, *, task_id: str | None
+    store: TaskStore | None, session: Session, *, task_id: str | None, plan_id: str
 ) -> None:
     if store is None:
         if task_id is not None:
@@ -26,12 +20,6 @@ async def claim_abandonment_task_fence(
     if not store.supports_session_retention_epochs:
         raise NotImplementedError("Session abandonment requires task retention epoch fencing.")
     session_id = session.id
-    plan_id = abandonment_task_plan_id(session_id)
-    retained = await store.load_session_closure_claim(session_id)
-    if retained is not None:
-        if retained.session_id != session_id or retained.plan_id != plan_id:
-            raise SessionStatusConflict("Session tasks already belong to another closure.")
-        return
     if task_id is not None:
         attached = await store.load_task(task_id)
         if attached is not None and (
