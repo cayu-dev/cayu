@@ -13,7 +13,7 @@ test("packaged dashboard carries the licenses for its bundled code", () => {
     ["@floating-ui/dom", "MIT"],
     ["@floating-ui/react-dom", "MIT"],
     ["@floating-ui/utils", "MIT"],
-    ["@microsoft/fetch-event-source", "MIT"],
+    ["fetch-sse-kit", "MIT"],
     ["@tanstack/history", "MIT"],
     ["@tanstack/query-core", "MIT"],
     ["@tanstack/react-query", "MIT"],

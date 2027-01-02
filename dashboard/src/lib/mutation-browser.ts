@@ -1,4 +1,4 @@
-import type { EventSourceMessage, FetchEventSourceInit } from "@microsoft/fetch-event-source"
+import type { SseMessage as EventSourceMessage, FetchEventSourceInit } from 'fetch-sse-kit'
 import { ApiClientError, fetchSessionEvents, fetchSessionState, throwResponseError } from "./api.ts"
 import { apiUrl } from "./config.ts"
 import type {
@@ -95,7 +95,7 @@ function abortableTimer(milliseconds: number, signal: AbortSignal): Promise<void
 }
 
 async function defaultFetchEventSourceLoader(): Promise<FetchEventSource> {
-  const module = await import("@microsoft/fetch-event-source")
+  const module = await import("fetch-sse-kit")
   return module.fetchEventSource
 }
 
